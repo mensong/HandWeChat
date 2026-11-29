@@ -2077,7 +2077,6 @@ class OcrChannel:
         last = frame.messages[-1] if frame.messages else None
         payload = {
             "event": "frame",
-            "title": frame.chat_title,
             "parsed": len(frame.messages),
             "last": (
                 hashlib.sha256(
