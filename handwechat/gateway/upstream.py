@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import logging
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -20,8 +21,20 @@ from handwechat.gateway.models import IncomingMessage
 logger = logging.getLogger("handwechat.gateway")
 
 _REQUEST_TIMEOUT_S = 10.0
+# 上游 listener/start 会阻塞到首帧识别出会话名，超时单独放宽。
+_LISTENER_TIMEOUT_S = 30.0
 
 HealthCallback = Callable[[dict | None], Awaitable[None]]
+
+
+class UpstreamHTTPError(Exception):
+    """上游返回非 2xx：保留状态码与上游错误码，供管理接口原样透传。"""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
 
 
 class UpstreamClient:
@@ -107,6 +120,33 @@ class UpstreamClient:
             self._get_json, f"/api/v1/send/{task_id}"
         )
 
+    async def start_listener(self) -> dict:
+        return await asyncio.to_thread(
+            self._post_json,
+            "/api/v1/listener/start",
+            {},
+            timeout=_LISTENER_TIMEOUT_S,
+        )
+
+    async def stop_listener(self) -> dict:
+        return await asyncio.to_thread(
+            self._post_json, "/api/v1/listener/stop", {}
+        )
+
+    async def refresh_health(self) -> dict | None:
+        """启停后立即读一次健康快照，让 status 马上反映新状态。"""
+
+        try:
+            self.health = await asyncio.to_thread(
+                self._get_json, "/api/v1/health"
+            )
+            self.health_error = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.health_error = f"{type(exc).__name__}: {exc}"
+        return self.health
+
     async def _connect_once(self) -> None:
         async with websockets.connect(
             self._config.upstream_ws_url,
@@ -148,23 +188,44 @@ class UpstreamClient:
             await self._queue.put(message)
 
     def _get_json(self, path: str) -> dict:
-        request = urllib.request.Request(
-            self._base_url() + path,
-            method="GET",
-        )
-        with urllib.request.urlopen(request, timeout=_REQUEST_TIMEOUT_S) as response:
-            return _loads(response.read())
+        return self._request_json(path)
 
-    def _post_json(self, path: str, payload: dict) -> dict:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    def _post_json(
+        self,
+        path: str,
+        payload: dict,
+        *,
+        timeout: float = _REQUEST_TIMEOUT_S,
+    ) -> dict:
+        return self._request_json(path, payload=payload, timeout=timeout)
+
+    def _request_json(
+        self,
+        path: str,
+        *,
+        payload: dict | None = None,
+        timeout: float = _REQUEST_TIMEOUT_S,
+    ) -> dict:
+        data = None
+        headers: dict[str, str] = {}
+        method = "GET"
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            method = "POST"
         request = urllib.request.Request(
             self._base_url() + path,
             data=data,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
+            headers=headers,
+            method=method,
         )
-        with urllib.request.urlopen(request, timeout=_REQUEST_TIMEOUT_S) as response:
-            return _loads(response.read())
+        try:
+            with urllib.request.urlopen(
+                request, timeout=timeout
+            ) as response:
+                return _loads(response.read())
+        except urllib.error.HTTPError as exc:
+            raise _upstream_error(exc) from exc
 
     def _post_multipart(self, path: str, text: str, image: dict) -> dict:
         boundary = f"----handwechat{uuid.uuid4().hex}"
@@ -221,6 +282,22 @@ def _ascii_filename(name: str) -> str:
     if not stem or stem.startswith("."):
         return f"image{suffix}" if suffix else "image"
     return cleaned
+
+
+def _upstream_error(exc: urllib.error.HTTPError) -> UpstreamHTTPError:
+    """把上游的错误响应体（code/message）还原成可透传的异常。"""
+
+    try:
+        body = json.loads(exc.read().decode("utf-8", errors="replace") or "{}")
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    code = str(body.get("code") or "").strip() or f"HTTP_{exc.code}"
+    message = str(body.get("message") or "").strip() or (
+        f"上游返回 HTTP {exc.code}"
+    )
+    return UpstreamHTTPError(int(exc.code), code, message)
 
 
 def _loads(raw: bytes) -> dict:

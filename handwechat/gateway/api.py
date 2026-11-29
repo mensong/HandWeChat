@@ -188,7 +188,7 @@ def create_app(
 
     app = FastAPI(title="HandWeChat Gateway", version=__version__)
     app.router.lifespan_context = lifespan
-    register_routes(app, admin, message_log)
+    register_routes(app, admin, message_log, upstream)
 
     @app.get("/", include_in_schema=False)
     def console() -> FileResponse:

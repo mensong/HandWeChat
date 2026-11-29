@@ -631,6 +631,13 @@
       </div>
       <div class="header-actions">
         <span class="pill" id="upstream-pill">上游状态获取中</span>
+        <span class="pill" id="listener-pill">OCR 监听获取中</span>
+        <button class="btn" id="listener-start" title="启动 OCR 监听" disabled>
+          <i data-lucide="play"></i><span id="listener-start-label">启动</span>
+        </button>
+        <button class="btn" id="listener-stop" title="停止 OCR 监听" disabled>
+          <i data-lucide="square"></i><span id="listener-stop-label">停止</span>
+        </button>
         <button class="btn ghost" id="token-button">
           <i data-lucide="key-round"></i><span id="token-label">设置管理令牌</span>
         </button>
@@ -879,10 +886,16 @@
       view: "apps",
       messages: [],
       traceId: null,
+      listenerBusy: "",
     };
 
     const els = {
       upstreamPill: $("#upstream-pill"),
+      listenerPill: $("#listener-pill"),
+      listenerStart: $("#listener-start"),
+      listenerStartLabel: $("#listener-start-label"),
+      listenerStop: $("#listener-stop"),
+      listenerStopLabel: $("#listener-stop-label"),
       tokenLabel: $("#token-label"),
       appsBody: $("#apps-body"),
       empty: $("#empty-state"),
@@ -1000,6 +1013,34 @@
       $("#stat-apps-sub").textContent = circuit ? circuit + " 个应用处于熔断" : "在线 / 已登记";
     }
 
+    function renderListener(status) {
+      const upstream = status.upstream || {};
+      const context = status.context || {};
+      const running = Boolean(context.listener_running);
+      if (state.listenerBusy === "start") {
+        setPill(els.listenerPill, "warn", "OCR 监听：启动中");
+      } else if (state.listenerBusy === "stop") {
+        setPill(els.listenerPill, "warn", "OCR 监听：停止中");
+      } else if (!upstream.connected) {
+        setPill(els.listenerPill, "bad", "OCR 监听：上游离线");
+      } else if (!context.health_ok) {
+        setPill(els.listenerPill, "warn", "OCR 监听：状态未知");
+      } else if (running) {
+        setPill(
+          els.listenerPill,
+          "ok",
+          "OCR 监听：运行中" + (context.chat_title ? " · " + context.chat_title : "")
+        );
+      } else {
+        setPill(els.listenerPill, "warn", "OCR 监听：已停止");
+      }
+      const ready = Boolean(upstream.connected && context.health_ok && context.online);
+      els.listenerStart.disabled = Boolean(state.listenerBusy) || running || !ready;
+      els.listenerStop.disabled = Boolean(state.listenerBusy) || !running || !upstream.connected;
+      els.listenerStartLabel.textContent = state.listenerBusy === "start" ? "启动中…" : "启动";
+      els.listenerStopLabel.textContent = state.listenerBusy === "stop" ? "停止中…" : "停止";
+    }
+
     function renderTable() {
       const keyword = state.filter.trim().toLowerCase();
       const apps = state.apps.filter((item) => {
@@ -1043,6 +1084,7 @@
       if (!state.status) return;
       renderHeader(state.status);
       renderStats(state.status);
+      renderListener(state.status);
       renderTable();
     }
 
@@ -1526,6 +1568,36 @@
       }
     }
 
+    async function setListener(action) {
+      if (!state.token) { openTokenDialog(); return; }
+      if (action === "stop") {
+        const ok = await confirmDialog(
+          "停止 OCR 监听",
+          "停止后会清空本次会话绑定，网关与下游应用将收不到新消息；换会话后需要重新启动监听。"
+        );
+        if (!ok) return;
+      }
+      state.listenerBusy = action;
+      if (state.status) renderListener(state.status);
+      try {
+        const data = await api("POST", "/api/v1/gateway/listener/" + action);
+        toast(action === "start" ? "OCR 监听已启动" : "OCR 监听已停止", "ok");
+        if (data && data.context && state.status) {
+          state.status.context = data.context;
+        }
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) {
+          state.tokenOk = false;
+          openTokenDialog();
+        } else {
+          toast(error.message, "bad");
+        }
+      } finally {
+        state.listenerBusy = "";
+        await refresh();
+      }
+    }
+
     els.appsBody.addEventListener("click", (event) => {
       const button = event.target.closest("button[data-action]");
       if (!button) return;
@@ -1599,6 +1671,8 @@
     $("#secret-close").addEventListener("click", () => $("#secret-dialog").close());
 
     $("#refresh-button").addEventListener("click", refresh);
+    els.listenerStart.addEventListener("click", () => setListener("start"));
+    els.listenerStop.addEventListener("click", () => setListener("stop"));
 
     refreshIcons();
     refresh();

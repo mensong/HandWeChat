@@ -15,6 +15,7 @@ from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 from handwechat.gateway.config import GatewayAppConfig, parse_app
 from handwechat.gateway.registry import AppRegistry
 from handwechat.gateway.trace import MessageLog
+from handwechat.gateway.upstream import UpstreamClient, UpstreamHTTPError
 
 logger = logging.getLogger("handwechat.gateway")
 
@@ -250,7 +251,10 @@ class GatewayAdmin:
 
 
 def register_routes(
-    app: FastAPI, admin: GatewayAdmin, messages: MessageLog
+    app: FastAPI,
+    admin: GatewayAdmin,
+    messages: MessageLog,
+    upstream: UpstreamClient,
 ) -> None:
     def require_admin(request: Request) -> None:
         token = admin.admin_token
@@ -299,6 +303,21 @@ def register_routes(
 
     app.include_router(router)
 
+    listener_router = APIRouter(
+        prefix="/api/v1/gateway/listener",
+        dependencies=[Depends(require_admin)],
+    )
+
+    @listener_router.post("/start")
+    async def start_listener() -> dict:
+        return await _listener_control(upstream, "start")
+
+    @listener_router.post("/stop")
+    async def stop_listener() -> dict:
+        return await _listener_control(upstream, "stop")
+
+    app.include_router(listener_router)
+
     messages_router = APIRouter(
         prefix="/api/v1/gateway/messages",
         dependencies=[Depends(require_admin)],
@@ -317,6 +336,28 @@ def register_routes(
         return {"message": record}
 
     app.include_router(messages_router)
+
+
+async def _listener_control(upstream: UpstreamClient, action: str) -> dict:
+    """转发上游 OCR 监听启停；上游的错误码与原文直接透传。"""
+
+    try:
+        if action == "start":
+            await upstream.start_listener()
+        else:
+            await upstream.stop_listener()
+    except UpstreamHTTPError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+    except Exception as exc:
+        raise HTTPException(
+            502, f"上游 API 不可达：{type(exc).__name__}: {exc}"
+        ) from exc
+    await upstream.refresh_health()
+    return {
+        "ok": True,
+        "status": "running" if action == "start" else "stopped",
+        "context": upstream.context(),
+    }
 
 
 def app_entry(app: GatewayAppConfig) -> dict:

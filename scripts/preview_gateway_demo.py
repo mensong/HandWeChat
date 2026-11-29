@@ -75,6 +75,20 @@ class FakeUpstream:
         async def task(task_id: str) -> dict:
             return {"task_id": task_id, "status": "success"}
 
+        @app.post("/api/v1/listener/start")
+        async def start_listener() -> dict:
+            self.health.update(
+                listener_running=True, chat_title="测试群", chat_type="group"
+            )
+            return {"status": "running"}
+
+        @app.post("/api/v1/listener/stop")
+        async def stop_listener() -> dict:
+            self.health.update(
+                listener_running=False, chat_title="", chat_type=None
+            )
+            return {"status": "stopped"}
+
         return app
 
 
