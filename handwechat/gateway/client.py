@@ -31,6 +31,9 @@ _TERMINAL_CLOSE_CODES = {
 
 _DEFAULT_OFFER_QUEUE = 100
 
+# 断线期间每个重连周期都打 WARNING 会刷屏；超过这个间隔才再提醒一次。
+_RECONNECT_WARN_INTERVAL = 60.0
+
 
 class GatewayClientError(Exception):
     """客户端无法继续运行。"""
@@ -246,6 +249,11 @@ class GatewayClient:
         self._offers: Optional[asyncio.Queue] = None
         self._stopped = False
         self._send_lock = asyncio.Lock()
+        self._connected_once = False
+        self._down_since: Optional[float] = None
+        self._fail_count = 0
+        self._last_error = ""
+        self._last_warn_at = 0.0
 
     async def run(self) -> None:
         """连接网关并持续处理询问，直到 stop() 或遇到不可恢复的关闭码。"""
@@ -262,13 +270,9 @@ class GatewayClient:
                 reason = _TERMINAL_CLOSE_CODES.get(code)
                 if reason is not None:
                     raise GatewayAuthError(f"{reason}（close={code}）") from exc
-                self.logger.warning(
-                    "网关连接关闭（%s），准备重连", _close_detail(exc)
-                )
+                self._note_disconnect(f"连接关闭（{_close_detail(exc)}）")
             except Exception as exc:
-                self.logger.warning(
-                    "网关连接异常：%s: %s", type(exc).__name__, exc
-                )
+                self._note_disconnect(f"{type(exc).__name__}: {exc}")
             finally:
                 self.connected = False
                 self.pin = None
@@ -276,6 +280,67 @@ class GatewayClient:
             if self._stopped:
                 break
             await asyncio.sleep(self.reconnect_seconds)
+
+    def _note_disconnect(self, reason: str) -> None:
+        """记录一次连接失败：首次和周期性提醒走 WARNING，其余降到 DEBUG。"""
+
+        if self._stopped:
+            return
+        now = time.monotonic()
+        self._last_error = reason
+        if self._down_since is None:
+            self._down_since = now
+            self._fail_count = 1
+            self._last_warn_at = now
+            if self._connected_once:
+                self.logger.warning(
+                    "网关连接中断：%s（%.1f 秒后重连）",
+                    reason,
+                    self.reconnect_seconds,
+                )
+            else:
+                self.logger.warning(
+                    "网关连接失败：%s（%.1f 秒后重试）",
+                    reason,
+                    self.reconnect_seconds,
+                )
+            return
+        self._fail_count += 1
+        self.logger.debug(
+            "网关连接失败（第 %d 次，已持续 %.0f 秒）：%s",
+            self._fail_count,
+            now - self._down_since,
+            reason,
+        )
+        if now - self._last_warn_at >= _RECONNECT_WARN_INTERVAL:
+            self._last_warn_at = now
+            self.logger.warning(
+                "网关仍未恢复：已持续 %.0f 秒，连接失败 %d 次（最近错误：%s）",
+                now - self._down_since,
+                self._fail_count,
+                reason,
+            )
+
+    def _note_connected(self) -> None:
+        """握手成功：首次连接记一条 INFO，断线后重连记恢复摘要。"""
+
+        if self._down_since is None:
+            if not self._connected_once:
+                self.logger.info(
+                    "已连接网关 %s，app_id=%s", self.url, self.app_id
+                )
+            self._connected_once = True
+            return
+        self.logger.info(
+            "网关连接已恢复：断线 %.1f 秒，连接失败 %d 次（最近错误：%s）",
+            time.monotonic() - self._down_since,
+            self._fail_count,
+            self._last_error,
+        )
+        self._connected_once = True
+        self._down_since = None
+        self._fail_count = 0
+        self._last_error = ""
 
     async def stop(self) -> None:
         self._stopped = True
@@ -344,6 +409,7 @@ class GatewayClient:
             self.connected = True
             self.pin = _pin_from(first.get("pin"))
             self.context = GatewayContext.from_payload(first.get("context") or {})
+            self._note_connected()
             await _maybe_await(self.on_connected, self.pin)
 
             self._offers = asyncio.Queue(maxsize=self.offer_queue_size)
@@ -368,7 +434,7 @@ class GatewayClient:
                     error = task.exception()
                     if error is not None:
                         raise error
-                self.logger.warning("网关连接已结束，准备重连")
+                self._note_disconnect("网关连接已结束")
             except asyncio.CancelledError:
                 for task in tasks:
                     task.cancel()
