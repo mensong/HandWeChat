@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import Counter, deque
 import ctypes
 from ctypes import wintypes
@@ -11,6 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import logging
+import multiprocessing
 from pathlib import Path
 import queue
 import re
@@ -50,10 +52,21 @@ _MENTION_PICKER_DELAY = 0.3
 _MENTION_FILTER_DELAY = 0.5
 _MENTION_SELECT_DELAY = 0.2
 _IMAGE_PREVIEW_DELAY = 1.0
-# 首帧要等 Paddle 完成一次推理，留足余量。
-_FIRST_FRAME_TIMEOUT = 10.0
+# 首帧要等 OCR 子进程启动、加载模型并完成一次推理，留足余量。
+_FIRST_FRAME_TIMEOUT = 30.0
+# OCR 子进程：出错即杀掉重建；重启期间当前帧直接丢弃，不阻塞采集。
+_OCR_WORKER_READY_TIMEOUT = 90.0
+_OCR_WORKER_REQUEST_TIMEOUT = 30.0
+_OCR_WORKER_BACKOFF = (2.0, 5.0, 15.0, 30.0, 60.0)
 # 发送结束后等 UI 稳定（浮层收起、气泡动画）再恢复截图。
 _SEND_SETTLE_DELAY = 0.5
+# Windows 会拒绝后台进程抢前台，单次 SetForegroundWindow 经常失败；
+# 多试几次并用 AttachThreadInput 兜底，失败时整体重试一次发送。
+_FOCUS_ATTEMPTS = 3
+_FOCUS_DELAY = 0.15
+_SEND_FOCUS_RETRY_DELAY = 0.6
+# 点击输入框后留一点时间让窗口完成激活，再做前台校验。
+_CLICK_ACTIVATE_DELAY = 0.1
 
 # 中文引号成对出现；端到端识别偶尔会漏掉末尾引号，用只识别路径复核。
 _QUOTE_PAIRS = (("“", "”"), ("「", "」"))
@@ -106,6 +119,10 @@ class OcrEngineUnavailableError(HWError):
 
 class OcrPaletteMissingError(HWError):
     """Raised when listening starts before the background palette is calibrated."""
+
+
+class WeChatFocusError(RuntimeError):
+    """微信窗口在发送前没能拿到前台焦点。"""
 
 
 @dataclass(frozen=True)
@@ -358,18 +375,18 @@ def _frame_signature(
     return digest.hexdigest()
 
 
-_shared_paddle_reader: Optional[PaddleLayoutReader] = None
+_shared_paddle_reader: Optional[SubprocessPaddleReader] = None
 _shared_paddle_reader_lock = threading.Lock()
 
 
-def get_paddle_layout_reader() -> PaddleLayoutReader:
-    """Reuse one OCR engine across channel restarts."""
+def get_paddle_layout_reader() -> SubprocessPaddleReader:
+    """Reuse one OCR subprocess across channel restarts."""
 
     global _shared_paddle_reader
     if _shared_paddle_reader is None:
         with _shared_paddle_reader_lock:
             if _shared_paddle_reader is None:
-                _shared_paddle_reader = PaddleLayoutReader()
+                _shared_paddle_reader = SubprocessPaddleReader()
     return _shared_paddle_reader
 
 
@@ -410,6 +427,11 @@ class PaddleLayoutReader:
                 **args,
             )
             return self._engine
+
+    def preload(self) -> None:
+        """在子进程开始接活前完成引擎加载，尽早暴露模型缺失等问题。"""
+
+        self._initialize()
 
     def recognize_lines(self, image: Image.Image) -> list[OcrLine]:
         engine = self._initialize()
@@ -533,6 +555,234 @@ class PaddleLayoutReader:
         except Exception:
             return text, score
         return text, score
+
+
+class OcrWorkerError(HWError):
+    """OCR 子进程失败；调用方记录状态后丢弃当前帧。"""
+
+
+class OcrWorkerCoolingDownError(OcrWorkerError):
+    """子进程重建冷却期内不重复上报，静默丢帧。"""
+
+
+class SubprocessPaddleReader:
+    """把 Paddle 引擎放进独立子进程，出错时杀掉重建。
+
+    Paddle 2.6.2 的 CPU 推理默认启用 oneDNN，rec 输入宽度随文本行宽度变化，
+    内存会随不同输入形状无限增长，长时间运行后必然出现
+    ``RuntimeError: could not create a primitive``。引擎状态一旦损坏无法在
+    进程内恢复（重建也只能回收部分内存），因此只有重启子进程才能自愈。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._process: Optional[multiprocessing.process.BaseProcess] = None
+        self._conn = None
+        self._seq = 0
+        self._failures = 0
+        self._next_retry_at = 0.0
+        self._last_rss_mb = 0.0
+        self._successes_since_log = 0
+        atexit.register(self.close)
+
+    def recognize_lines(self, image: Image.Image) -> list[OcrLine]:
+        rgb = image.convert("RGB")
+        payload = (rgb.width, rgb.height, rgb.tobytes())
+        with self._lock:
+            # 子进程故障多可通过重建恢复；同一次调用内重试一次，避免首帧因
+            # 一次异常直接让监听启动失败。重启期间当前帧丢弃，不阻塞采集。
+            for attempt in range(2):
+                self._ensure_worker_locked()
+                try:
+                    lines = self._exchange_locked(payload)
+                except (OcrWorkerError, OcrEngineUnavailableError):
+                    self._destroy_locked()
+                    if attempt == 0:
+                        continue
+                    self._record_failure_locked()
+                    raise
+                self._failures = 0
+                self._next_retry_at = 0.0
+                self._log_progress_locked()
+                return lines
+
+    def close(self) -> None:
+        try:
+            with self._lock:
+                self._destroy_locked()
+        except Exception:
+            pass
+
+    def _ensure_worker_locked(self) -> None:
+        if self._process is not None and self._process.is_alive():
+            return
+        self._destroy_locked()
+        remaining = self._next_retry_at - time.monotonic()
+        if remaining > 0:
+            raise OcrWorkerCoolingDownError(
+                f"OCR 子进程重建冷却中，剩余 {remaining:.0f}s"
+            )
+        self._start_worker_locked()
+
+    def _start_worker_locked(self) -> None:
+        from handwechat.ocr_worker import worker_main
+
+        context = multiprocessing.get_context("spawn")
+        parent_conn, child_conn = context.Pipe()
+        process = context.Process(
+            target=worker_main,
+            args=(child_conn,),
+            daemon=True,
+        )
+        process.start()
+        child_conn.close()
+        self._process = process
+        self._conn = parent_conn
+        try:
+            if not parent_conn.poll(_OCR_WORKER_READY_TIMEOUT):
+                raise OcrWorkerError("OCR 子进程启动超时")
+            message = parent_conn.recv()
+        except OSError as exc:
+            raise OcrWorkerError(
+                f"OCR 子进程启动失败：{type(exc).__name__}"
+            ) from exc
+        if not message or message[0] != "ready":
+            detail = message[1] if message and len(message) > 1 else "未知原因"
+            raise OcrEngineUnavailableError(str(detail))
+
+    def _exchange_locked(self, payload: tuple[int, int, bytes]) -> list[OcrLine]:
+        self._seq += 1
+        seq = self._seq
+        assert self._conn is not None
+        try:
+            self._conn.send((seq, *payload))
+        except (OSError, ValueError) as exc:
+            raise OcrWorkerError(
+                f"OCR 子进程通信失败：{type(exc).__name__}"
+            ) from exc
+        deadline = time.monotonic() + _OCR_WORKER_REQUEST_TIMEOUT
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OcrWorkerError(
+                    f"OCR 子进程响应超时（{_OCR_WORKER_REQUEST_TIMEOUT:.0f}s）"
+                )
+            if not self._conn.poll(min(remaining, 1.0)):
+                if self._process is not None and not self._process.is_alive():
+                    raise OcrWorkerError("OCR 子进程已退出")
+                continue
+            try:
+                message = self._conn.recv()
+            except OSError as exc:
+                raise OcrWorkerError(
+                    f"OCR 子进程通信中断：{type(exc).__name__}"
+                ) from exc
+            if message and message[0] == seq:
+                break
+        if len(message) >= 2 and message[1] == "ok":
+            self._last_rss_mb = float(message[3]) if len(message) > 3 else 0.0
+            return list(message[2] or ())
+        detail = message[2] if len(message) > 2 else "未知错误"
+        raise OcrWorkerError(str(detail))
+
+    def _record_failure_locked(self) -> None:
+        self._failures += 1
+        index = min(self._failures - 1, len(_OCR_WORKER_BACKOFF) - 1)
+        self._next_retry_at = time.monotonic() + _OCR_WORKER_BACKOFF[index]
+
+    def _log_progress_locked(self) -> None:
+        self._successes_since_log += 1
+        if self._successes_since_log < 100:
+            return
+        self._successes_since_log = 0
+        logger.info(
+            _log_record(event="ocr_worker", rss_mb=round(self._last_rss_mb, 1))
+        )
+
+    def _destroy_locked(self) -> None:
+        process = self._process
+        conn = self._conn
+        self._process = None
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.send(None)
+            except (OSError, ValueError):
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if process is not None:
+            try:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=5)
+            except (OSError, ValueError):
+                pass
+
+
+def _window_info(hwnd: int) -> str:
+    """Describe one top-level window for send-failure diagnostics."""
+
+    try:
+        if not hwnd:
+            return "无窗口"
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        length = user32.GetWindowTextLengthW(wintypes.HWND(hwnd))
+        title = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(wintypes.HWND(hwnd), title, length + 1)
+        class_name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(wintypes.HWND(hwnd), class_name, len(class_name))
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        process = ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if handle:
+            path = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(path))
+            if kernel32.QueryFullProcessImageNameW(
+                handle, 0, path, ctypes.byref(size)
+            ):
+                process = Path(path.value).name
+            kernel32.CloseHandle(handle)
+        return (
+            f"hwnd=0x{int(hwnd):x} 标题={title.value!r} "
+            f"类名={class_name.value!r} 进程={process or '?'}"
+        )
+    except Exception as exc:
+        return f"窗口信息读取失败：{type(exc).__name__}: {exc}"
+
+
+def _foreground_window_info() -> str:
+    """Describe the current foreground window for send-failure diagnostics."""
+
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return "无前台窗口"
+    return _window_info(int(hwnd))
+
+
+def _point_root_window(x: int, y: int) -> int:
+    """返回屏幕坐标处最上层窗口的顶层句柄，用来确认点击落点。"""
+
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    under = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+    if not under:
+        return 0
+    return int(user32.GetAncestor(under, 2) or 0)  # GA_ROOT
 
 
 def _find_wechat_window() -> tuple[int, tuple[int, int, int, int]] | None:
@@ -1187,28 +1437,36 @@ class OcrChannel:
             raise ValueError("发送内容不能为空")
         if payload.image_path is not None and not payload.image_path.is_file():
             raise ValueError(f"图片不存在：{payload.image_path}")
-        with self._send_lock:
-            try:
-                rect = self._confirm_chat()
-                self._click_input(rect)
-                self._assert_wechat_foreground()
-                self._clear_input()
-                for kind, value in split_mentions(payload.text):
-                    if kind == "mention_all":
-                        self._type_mention_all()
-                    elif kind == "mention":
-                        self._type_mention(value)
-                    else:
-                        self._paste_text(value)
-                if payload.image_path is not None:
-                    self._paste_image(payload.image_path)
-                    time.sleep(_IMAGE_PREVIEW_DELAY)
-                time.sleep(0.15)
-                self._press_send_shortcut()
-                return True
-            finally:
-                # 无论成功失败都留出 UI 稳定时间，期间截图保持暂停。
-                time.sleep(_SEND_SETTLE_DELAY)
+        for attempt in range(2):
+            with self._send_lock:
+                try:
+                    hwnd, rect = self._confirm_chat()
+                    # 先点击输入框：合成点击属于用户输入，不受前台锁限制，
+                    # 是后台进程让微信拿到键盘焦点最可靠的方式。
+                    self._click_input(hwnd, rect)
+                    self._assert_wechat_foreground(hwnd, "点击输入框后")
+                    self._clear_input()
+                    for kind, value in split_mentions(payload.text):
+                        if kind == "mention_all":
+                            self._type_mention_all()
+                        elif kind == "mention":
+                            self._type_mention(value)
+                        else:
+                            self._paste_text(value)
+                    if payload.image_path is not None:
+                        self._paste_image(payload.image_path)
+                        time.sleep(_IMAGE_PREVIEW_DELAY)
+                    time.sleep(0.15)
+                    self._press_send_shortcut()
+                    return True
+                except WeChatFocusError:
+                    # 抢焦点失败时还没有输入任何内容，整体重试一次。
+                    if attempt >= 1:
+                        raise
+                finally:
+                    # 无论成功失败都留出 UI 稳定时间，期间截图保持暂停。
+                    time.sleep(_SEND_SETTLE_DELAY)
+            time.sleep(_SEND_FOCUS_RETRY_DELAY)
 
     def _capture_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -1303,6 +1561,9 @@ class OcrChannel:
                 parsed = self._read_frame(frame)
                 self._mark_signature_accepted(frame.signature)
                 self._parse_queue.put(parsed)
+            except OcrWorkerCoolingDownError:
+                # 首次失败已经记录过状态，冷却期内静默丢帧，等下次重建。
+                continue
             except Exception as exc:
                 self._report_error("OCR 解析", exc)
                 self._fail_pending_bind("启动监听失败：首帧 OCR 解析异常")
@@ -2146,33 +2407,47 @@ class OcrChannel:
             encoding="utf-8",
         )
 
-    def _confirm_chat(self) -> tuple[int, int, int, int]:
-        """Locate the WeChat window and bring it to the front."""
+    def _confirm_chat(self) -> tuple[int, tuple[int, int, int, int]]:
+        """Locate the WeChat window and make a best-effort attempt to focus it."""
 
         located = _find_wechat_window()
         if located is None:
             raise RuntimeError("未找到微信主窗口")
         hwnd, rect = located
         self._focus_window(hwnd)
-        time.sleep(0.15)
-        self._assert_wechat_foreground()
-        return rect
+        return hwnd, rect
 
-    def _assert_wechat_foreground(self) -> None:
-        located = _find_wechat_window()
-        if located is None:
-            raise RuntimeError("未找到微信主窗口")
-        hwnd, _rect = located
-        if ctypes.windll.user32.GetForegroundWindow() != hwnd:
-            raise RuntimeError("微信窗口未能获得前台焦点，可能桌面正被占用")
+    def _assert_wechat_foreground(self, hwnd: int, stage: str = "") -> None:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        foreground = user32.GetForegroundWindow()
+        if int(foreground or 0) != int(hwnd):
+            where = f"（{stage}）" if stage else ""
+            raise WeChatFocusError(
+                "微信窗口未能获得前台焦点，可能桌面正被占用"
+                f"{where}（当前前台：{_foreground_window_info()}）"
+            )
 
-    def _click_input(self, rect: tuple[int, int, int, int]) -> None:
+    def _click_input(self, hwnd: int, rect: tuple[int, int, int, int]) -> None:
         left, top, right, bottom = rect
         width = right - left
         height = bottom - top
         x = int(width * self.input_x_ratio)
         y = int(height * self.input_y_ratio)
-        self._click_window_point(rect, x, y)
+        # 临时置顶，确保点击落点是微信而不是挡在前面的窗口。
+        raised = self._bring_window_to_front(hwnd)
+        try:
+            root = _point_root_window(left + x, top + y)
+            if root != int(hwnd):
+                raise WeChatFocusError(
+                    "微信输入框坐标被其他窗口占用，未执行点击"
+                    f"（坐标 {left + x},{top + y}，窗口：{_window_info(root)}）"
+                )
+            self._click_window_point(rect, x, y)
+            time.sleep(_CLICK_ACTIVATE_DELAY)
+        finally:
+            if raised:
+                self._release_window_front(hwnd)
 
     def _clear_input(self) -> None:
         self._press_combo(0x11, 0x41)  # Ctrl+A
@@ -2219,10 +2494,81 @@ class OcrChannel:
         self._tap(0x0D)  # Enter
 
     def _focus_window(self, hwnd: int) -> None:
+        """专注微信窗口；后台进程常被前台锁拦住，必要时强制切换。"""
+
         user32 = ctypes.windll.user32
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        user32.SetForegroundWindow(hwnd)
+        kernel32 = ctypes.windll.kernel32
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.BOOL,
+        ]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        switch_to_window = getattr(user32, "SwitchToThisWindow", None)
+        if switch_to_window is not None:
+            switch_to_window.argtypes = [wintypes.HWND, wintypes.BOOL]
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        target = wintypes.HWND(hwnd)
+
+        def _is_foreground() -> bool:
+            foreground = user32.GetForegroundWindow()
+            return int(foreground or 0) == int(hwnd)
+
+        if user32.IsIconic(target):
+            user32.ShowWindow(target, 9)  # SW_RESTORE
+            time.sleep(0.12)
+
+        for _attempt in range(_FOCUS_ATTEMPTS):
+            user32.SetForegroundWindow(target)
+            time.sleep(_FOCUS_DELAY)
+            if _is_foreground():
+                return
+            # 只有前台线程才有权切换前台：临时接管它的输入队列再试一次。
+            foreground = user32.GetForegroundWindow()
+            if foreground:
+                pid = wintypes.DWORD(0)
+                foreground_thread = user32.GetWindowThreadProcessId(
+                    foreground, ctypes.byref(pid)
+                )
+                current_thread = kernel32.GetCurrentThreadId()
+                attached = False
+                if foreground_thread and foreground_thread != current_thread:
+                    attached = bool(
+                        user32.AttachThreadInput(
+                            current_thread, foreground_thread, True
+                        )
+                    )
+                try:
+                    user32.BringWindowToTop(target)
+                    user32.SetForegroundWindow(target)
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(
+                            current_thread, foreground_thread, False
+                        )
+                time.sleep(_FOCUS_DELAY)
+                if _is_foreground():
+                    return
+            if switch_to_window is not None:
+                switch_to_window(target, True)
+            time.sleep(_FOCUS_DELAY)
+            if _is_foreground():
+                return
 
     def _bring_window_to_front(self, hwnd: int) -> bool:
         """Put WeChat above overlapping windows before reading screen pixels."""
@@ -2355,7 +2701,12 @@ class OcrChannel:
     ) -> None:
         left, top, _right, _bottom = rect
         user32 = ctypes.windll.user32
-        user32.SetCursorPos(left + x, top + y)
+        user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        user32.SetCursorPos.restype = wintypes.BOOL
+        if not user32.SetCursorPos(left + x, top + y):
+            raise RuntimeError(
+                f"移动鼠标到输入框失败（坐标 {left + x},{top + y}）"
+            )
         time.sleep(0.03)
         user32.mouse_event(0x0002, 0, 0, 0, 0)
         user32.mouse_event(0x0004, 0, 0, 0, 0)

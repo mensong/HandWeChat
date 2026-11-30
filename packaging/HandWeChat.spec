@@ -11,7 +11,7 @@ common_datas = [
     (str(ROOT / "ocr_models"), "ocr_models"),
 ]
 common_binaries = []
-common_hiddenimports = ["handwechat.ocr_channel"]
+common_hiddenimports = ["handwechat.ocr_channel", "handwechat.ocr_worker"]
 
 for package_name in ("paddle", "paddleocr", "fastapi", "uvicorn", "websockets"):
     datas, binaries, hiddenimports = collect_all(package_name)
