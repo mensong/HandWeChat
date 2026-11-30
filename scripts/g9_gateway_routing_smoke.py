@@ -99,6 +99,20 @@ async def scenario_group_filter() -> None:
     print("PASS 组外应用不会收到 offer")
 
 
+async def scenario_group_filter_member_suffix() -> None:
+    config = GatewayConfig(apps=[app("a-group", 10, groups=["群A"])])
+    dispatcher, offer, _pins, registry = build(
+        config,
+        lambda app_id, _msg, _pinned: Decision.consume(),
+        {"chat_title": "群A(32)", "chat_type": "group"},
+    )
+    set_rules(registry, "a-group", [{"keywords": ["签到"]}])
+    outcome = await dispatcher.dispatch(message("签到"))
+    dispatcher.close()
+    assert outcome.consumed_by == "a-group", outcome
+    print("PASS 会话名带人数后缀时仍按群名匹配 groups")
+
+
 async def scenario_rules_and_catch_all() -> None:
     config = GatewayConfig(
         apps=[
@@ -357,6 +371,7 @@ def scenario_rule_validation() -> None:
 
 async def main() -> None:
     await scenario_group_filter()
+    await scenario_group_filter_member_suffix()
     await scenario_rules_and_catch_all()
     await scenario_catch_all_failover()
     await scenario_rewrite_recomputes_rules()

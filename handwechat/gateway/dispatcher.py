@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import dataclass, field, replace
 import json
 import logging
+import re
 import time
 from typing import Awaitable, Callable
 
@@ -29,6 +30,14 @@ from handwechat.gateway.trace import MessageLog, clip
 logger = logging.getLogger("handwechat.gateway")
 
 _MAX_LOG_CONTENT = 200
+
+_COUNT_SUFFIX = re.compile(r"[（(]\s*\d+\s*[)）]\s*$")
+
+
+def normalize_chat_key(title: str) -> str:
+    """会话名可能带群人数后缀（如「公司群(32)」），作 key 前去掉后缀并 trim。"""
+    return _COUNT_SUFFIX.sub("", title or "").strip()
+
 
 OfferFunc = Callable[..., Awaitable["tuple[Decision, str]"]]
 SendReplyFunc = Callable[..., Awaitable[object]]
@@ -452,7 +461,10 @@ class Dispatcher:
         groups = app.config.groups
         if not groups:
             return True
-        return bool(chat_title) and chat_title in groups
+        key = normalize_chat_key(chat_title)
+        return bool(key) and any(
+            normalize_chat_key(group) == key for group in groups
+        )
 
     def _active_pin(
         self, now: float, chat_title: str
@@ -476,9 +488,11 @@ class Dispatcher:
 
     @staticmethod
     def _pin_chat_eligible(pin: PinState, chat_title: str) -> bool:
-        if not pin.chat_title or not chat_title:
+        pin_key = normalize_chat_key(pin.chat_title)
+        key = normalize_chat_key(chat_title)
+        if not pin_key or not key:
             return True
-        return pin.chat_title == chat_title
+        return pin_key == key
 
     def _timeout_seconds(self, app: AppRuntime) -> float:
         timeout_ms = app.config.timeout_ms or self.registry.config.default_offer_timeout_ms
