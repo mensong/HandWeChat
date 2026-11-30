@@ -27,6 +27,7 @@ from handwechat.api.config import (
 from handwechat.api.message_buffer import BufferedMessage, MessageBuffer
 from handwechat.api.send_tasks import SendTask, SendTaskStore
 from handwechat.errors import HWError, WeChatOfflineError
+from handwechat.mentions import normalize_mention_all
 from handwechat.ocr_calibration import (
     OcrCalibration,
     load_ocr_calibration,
@@ -537,7 +538,7 @@ class ApiService:
 
     def send(self, text: str) -> SendTask:
         channel = self._require_ocr_channel()
-        payload = SendPayload(text=text)
+        payload = SendPayload(text=normalize_mention_all(text))
         task = self.send_tasks.create(payload.display_text())
         channel.send(payload, task_id=task.task_id)
         return task
@@ -565,7 +566,7 @@ class ApiService:
             Path(image_name).name or Path(filename).name or image_path.name
         )
         payload = SendPayload(
-            text=text,
+            text=normalize_mention_all(text),
             image_path=image_path,
             image_name=display_name,
         )

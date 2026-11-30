@@ -9,6 +9,7 @@ import uuid
 
 from PySide6.QtCore import QObject, QThread, Signal
 
+from handwechat.mentions import normalize_mention_all
 from handwechat.models import BaseMessage
 from handwechat.ocr_calibration import load_ocr_calibration
 from handwechat.ocr_channel import OcrChannel, configure_ocr_logging
@@ -126,7 +127,7 @@ class WeChatController(QObject):
         task_id = f"gui_{uuid.uuid4().hex}"
         path = Path(image_path) if image_path else None
         payload = SendPayload(
-            text=text,
+            text=normalize_mention_all(text),
             image_path=path,
             image_name=path.name if path else "",
         )

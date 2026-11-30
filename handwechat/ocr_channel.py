@@ -1194,7 +1194,9 @@ class OcrChannel:
                 self._assert_wechat_foreground()
                 self._clear_input()
                 for kind, value in split_mentions(payload.text):
-                    if kind == "mention":
+                    if kind == "mention_all":
+                        self._type_mention_all()
+                    elif kind == "mention":
                         self._type_mention(value)
                     else:
                         self._paste_text(value)
@@ -2196,6 +2198,14 @@ class OcrChannel:
         self._set_clipboard_text(name)
         self._paste_clipboard()
         time.sleep(_MENTION_FILTER_DELAY)
+        self._press_enter()
+        time.sleep(_MENTION_SELECT_DELAY)
+
+    def _type_mention_all(self) -> None:
+        """Trigger the mention picker and take the first entry (所有人)."""
+
+        self._type_at_sign()
+        time.sleep(_MENTION_PICKER_DELAY)
         self._press_enter()
         time.sleep(_MENTION_SELECT_DELAY)
 

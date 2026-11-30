@@ -60,7 +60,7 @@ class MainWindow(QMainWindow):
         self._log("界面已启动，正在确认微信窗口")
         self._log(
             "提示：请将微信 设置→快捷键→发送消息 设为 Ctrl+Enter，"
-            "消息中的 [@群昵称] 会自动转换为 @ 提及"
+            "消息中的 [@群昵称]、[@]（@所有人）会自动转换为 @ 提及"
         )
         self.attach()
 
@@ -106,9 +106,9 @@ class MainWindow(QMainWindow):
 
         bottom = QHBoxLayout()
         self.input_edit = QLineEdit(page)
-        self.input_edit.setPlaceholderText("输入消息，支持 [@群昵称]")
+        self.input_edit.setPlaceholderText("输入消息，支持 [@群昵称]、[@]（@所有人）")
         self.input_edit.setToolTip(
-            "消息中的 [@群昵称] 会转换为微信 @ 提及；"
+            "消息中的 [@群昵称]、[@]（@所有人）会转换为微信 @ 提及；"
             "请先将微信 设置→快捷键→发送消息 设为 Ctrl+Enter"
         )
         self.input_edit.returnPressed.connect(self._send_current)
@@ -128,7 +128,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(bottom)
         self.mention_hint_label = QLabel(
             "提示：请将微信 设置→快捷键→发送消息 设为 Ctrl+Enter；"
-            "消息中的 [@群昵称] 会自动转换为 @ 提及"
+            "消息中的 [@群昵称]、[@]（@所有人）会自动转换为 @ 提及"
         )
         self.mention_hint_label.setWordWrap(True)
         layout.addWidget(self.mention_hint_label)
