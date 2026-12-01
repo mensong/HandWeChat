@@ -30,6 +30,16 @@ class SendCoordinator:
         self._poll_interval = max(0.05, float(poll_interval))
         self._timeout = max(1.0, float(timeout))
         self._tasks: set[asyncio.Task] = set()
+        # 同一应用的主动 send 与 decision response 共用一把锁，保证消息
+        # 按应用提交顺序入队，避免并发请求在网关侧乱序。
+        self._app_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, app_id: str) -> asyncio.Lock:
+        lock = self._app_locks.get(app_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._app_locks[app_id] = lock
+        return lock
 
     async def send_for_decision(
         self,
@@ -41,27 +51,28 @@ class SendCoordinator:
     ) -> tuple[int, int]:
         """按顺序发送 response 展开后的每条消息，返回 (成功, 失败)。"""
 
-        total = len(parts)
-        sent = 0
-        failed = 0
-        for index, part in enumerate(parts):
-            text = str(part.get("text") or "")
-            image = part.get("image")
-            ok = await self._send(
-                text,
-                app_id=app_id,
-                dispatch_id=dispatch_id,
-                offer_id=offer_id,
-                request_id="",
-                image=image,
-                part_index=index,
-                part_count=total,
-            )
-            if ok:
-                sent += 1
-            else:
-                failed += 1
-        return sent, failed
+        async with self._lock_for(app_id):
+            total = len(parts)
+            sent = 0
+            failed = 0
+            for index, part in enumerate(parts):
+                text = str(part.get("text") or "")
+                image = part.get("image")
+                ok = await self._send(
+                    text,
+                    app_id=app_id,
+                    dispatch_id=dispatch_id,
+                    offer_id=offer_id,
+                    request_id="",
+                    image=image,
+                    part_index=index,
+                    part_count=total,
+                )
+                if ok:
+                    sent += 1
+                else:
+                    failed += 1
+            return sent, failed
 
     async def send_from_app(
         self,
@@ -72,16 +83,17 @@ class SendCoordinator:
         dispatch_id: str = "",
         image: dict | None = None,
     ) -> None:
-        await self._send(
-            text,
-            app_id=app_id,
-            dispatch_id=dispatch_id,
-            offer_id="",
-            request_id=request_id,
-            image=image,
-            part_index=0,
-            part_count=1,
-        )
+        async with self._lock_for(app_id):
+            await self._send(
+                text,
+                app_id=app_id,
+                dispatch_id=dispatch_id,
+                offer_id="",
+                request_id=request_id,
+                image=image,
+                part_index=0,
+                part_count=1,
+            )
 
     async def close(self) -> None:
         tasks = list(self._tasks)
