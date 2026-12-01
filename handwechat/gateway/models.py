@@ -48,6 +48,7 @@ class IncomingMessage:
     dispatch_id: str
     type: str = "text"
     extra: dict = field(default_factory=dict)
+    replay_of: str = ""
 
     @classmethod
     def from_upstream(cls, item: dict) -> "IncomingMessage":

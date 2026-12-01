@@ -47,6 +47,7 @@ def _summary(record: dict) -> dict:
     return {
         "id": record.get("id"),
         "message_id": record.get("message_id"),
+        "replay_of": record.get("replay_of") or "",
         "received_at": record.get("received_at"),
         "recorded_at": record.get("recorded_at"),
         "sender": record.get("sender"),

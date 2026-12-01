@@ -355,6 +355,24 @@ class Dispatcher:
         )
         return outcome
 
+    def replay(self, record: dict) -> str:
+        """按日志记录重建一条消息入队；队列满时抛出 asyncio.QueueFull。"""
+
+        item = dict(record.get("payload") or {})
+        item["received_at"] = now_iso()
+        message = replace(
+            IncomingMessage.from_upstream(item),
+            replay_of=str(record.get("id") or ""),
+        )
+        self.queue.put_nowait(message)
+        self._log(
+            "replay",
+            trace_id=message.replay_of,
+            message_id=message.id,
+            dispatch_id=message.dispatch_id,
+        )
+        return message.dispatch_id
+
     def _record_trace(
         self,
         message: IncomingMessage,
@@ -376,6 +394,8 @@ class Dispatcher:
             {
                 "id": message.dispatch_id or message.id,
                 "message_id": message.id,
+                "replay_of": message.replay_of,
+                "payload": message.to_payload(),
                 "received_at": message.received_at,
                 "recorded_at": now_iso(),
                 "sender": message.sender,

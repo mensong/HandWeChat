@@ -128,6 +128,7 @@
 
     .btn.ghost { background: transparent; }
     .btn.icon { padding: 6px; }
+    .btn.small { padding: 3px 8px; font-size: 12px; }
 
     .stats {
       display: grid;
@@ -472,6 +473,7 @@
       font-variant-numeric: tabular-nums;
     }
     .route { font-size: 12px; color: var(--text-muted); }
+    .messages-table .op-cell { text-align: right; white-space: nowrap; }
 
     .trace-panel {
       position: fixed;
@@ -608,8 +610,8 @@
 
     @media (max-width: 1000px) {
       table { min-width: 680px; }
-      thead th:nth-child(7), tbody td:nth-child(7),
-      thead th:nth-child(8), tbody td:nth-child(8) { display: none; }
+      #apps-table thead th:nth-child(7), #apps-table tbody td:nth-child(7),
+      #apps-table thead th:nth-child(8), #apps-table tbody td:nth-child(8) { display: none; }
       .rules { max-width: 180px; }
     }
 
@@ -735,6 +737,7 @@
                 <th>处理</th>
                 <th>耗时</th>
                 <th>途经</th>
+                <th style="text-align:right">操作</th>
               </tr>
             </thead>
             <tbody id="messages-body"></tbody>
@@ -1354,6 +1357,7 @@
           <td>${handled}</td>
           <td class="nums">${item.elapsed_ms ?? 0}ms</td>
           <td class="route">${escapeHtml(route)}</td>
+          <td class="op-cell"><button class="btn small" data-replay="${escapeHtml(item.id)}" title="重新走一次应用链"><i data-lucide="rotate-ccw"></i>重放</button></td>
         </tr>`;
       }).join("");
       const empty = rows.length === 0;
@@ -1363,6 +1367,33 @@
         $("#messages-empty-text").textContent = emptyText || "还没有消息。网关收到消息后会出现在这里。";
       }
       refreshIcons();
+    }
+
+    async function replayMessage(traceId, button) {
+      if (!state.token) { openTokenDialog(); return; }
+      const ok = await confirmDialog(
+        "重放消息",
+        "这条消息会重新交给当前应用链处理，应用可能再次产生回复并发送到当前聊天。"
+      );
+      if (!ok) return;
+      button.disabled = true;
+      try {
+        await api(
+          "POST",
+          "/api/v1/gateway/messages/" + encodeURIComponent(traceId) + "/replay"
+        );
+        toast("已加入重放队列", "ok");
+        await refreshMessages();
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) {
+          state.tokenOk = false;
+          openTokenDialog();
+        } else {
+          toast(error.message, "bad");
+        }
+      } finally {
+        button.disabled = false;
+      }
     }
 
     const RESULT_LABEL = {
@@ -1474,6 +1505,7 @@
         <span class="meta">${escapeHtml(record.chat || "未知聊天")}</span>
         <span class="meta">发送者 ${escapeHtml(record.sender || "-")}</span>
         <span class="meta">耗时 ${record.elapsed_ms ?? 0}ms</span>
+        ${record.replay_of ? '<span class="meta">重放自 ' + escapeHtml(shortText(record.replay_of, 12)) + "</span>" : ""}
       </div>`;
 
       const entry = `<div class="flow-card">
@@ -1615,6 +1647,12 @@
     });
 
     els.messagesBody.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-replay]");
+      if (button) {
+        event.stopPropagation();
+        replayMessage(button.dataset.replay, button);
+        return;
+      }
       const row = event.target.closest("tr[data-trace]");
       if (row) openTrace(row.dataset.trace);
     });

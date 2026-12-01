@@ -13,6 +13,7 @@ from typing import Awaitable, Callable
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 
 from handwechat.gateway.config import GatewayAppConfig, parse_app
+from handwechat.gateway.dispatcher import normalize_chat_key
 from handwechat.gateway.registry import AppRegistry
 from handwechat.gateway.trace import MessageLog
 from handwechat.gateway.upstream import UpstreamClient, UpstreamHTTPError
@@ -255,6 +256,7 @@ def register_routes(
     admin: GatewayAdmin,
     messages: MessageLog,
     upstream: UpstreamClient,
+    replay: Callable[[dict], str],
 ) -> None:
     def require_admin(request: Request) -> None:
         token = admin.admin_token
@@ -335,7 +337,41 @@ def register_routes(
             raise HTTPException(404, "消息不存在或已滑出日志")
         return {"message": record}
 
+    @messages_router.post("/{trace_id}/replay", status_code=202)
+    async def replay_message(trace_id: str) -> dict:
+        record = messages.get(trace_id)
+        if record is None:
+            raise HTTPException(404, "消息不存在或已滑出日志")
+        _ensure_current_chat(record, upstream)
+        try:
+            new_id = replay(record)
+        except asyncio.QueueFull as exc:
+            raise HTTPException(429, "消息队列已满，请稍后重试") from exc
+        return {
+            "ok": True,
+            "trace_id": new_id,
+            "message_id": record.get("message_id"),
+        }
+
     app.include_router(messages_router)
+
+
+def _ensure_current_chat(
+    record: dict, upstream: UpstreamClient
+) -> None:
+    """重放只对当前监听的会话开放，避免回复发到别的聊天。"""
+
+    context = upstream.context()
+    current = str(context.get("chat_title") or "")
+    recorded = str(record.get("chat") or "")
+    if not context.get("listener_running") or not current:
+        raise HTTPException(409, "当前没有监听会话，无法重放")
+    if normalize_chat_key(recorded) != normalize_chat_key(current):
+        raise HTTPException(
+            409,
+            f"这条消息属于「{recorded or '未知会话'}」，"
+            f"只能在当前监听会话「{current}」内重放",
+        )
 
 
 async def _listener_control(upstream: UpstreamClient, action: str) -> dict:

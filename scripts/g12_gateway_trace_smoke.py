@@ -189,6 +189,47 @@ async def scenario_rewrite_ignored() -> None:
     print("PASS can_rewrite=false 的改写被标记为忽略且内容不变")
 
 
+async def scenario_replay() -> None:
+    log = MessageLog()
+    config = GatewayConfig(
+        queue_size=1,
+        apps=[app("checkin", 10, rules=[{"regex": "^签到$"}])],
+    )
+
+    def handler(app_id: str, msg):
+        assert msg.content == "签到", msg.content
+        return Decision.consume(response=[ResponseItem.new(text="签到成功")])
+
+    dispatcher, offer = build(config, handler, log)
+    await dispatcher.dispatch(message("签到"))
+    original = log.recent(1)[0]
+    record = log.get(original["id"])
+    assert record is not None, original
+
+    replay_id = dispatcher.replay(record)
+    try:
+        dispatcher.replay(record)
+    except asyncio.QueueFull:
+        pass
+    else:
+        raise AssertionError("队列已满时重放应抛出 QueueFull")
+
+    queued = await dispatcher.queue.get()
+    await dispatcher.dispatch(queued)
+    dispatcher.close()
+
+    assert queued.dispatch_id == replay_id, queued
+    assert queued.replay_of == original["id"], queued
+    assert queued.id == record["message_id"], queued
+    latest = log.recent(1)[0]
+    assert latest["id"] == replay_id, latest
+    assert latest["replay_of"] == original["id"], latest
+    assert latest["message_id"] == record["message_id"], latest
+    assert latest["consumed_by"] == "checkin", latest
+    assert offer.calls == ["checkin", "checkin"], offer.calls
+    print("PASS 重放按原始消息重新入队并产生带 replay_of 的新轨迹")
+
+
 def scenario_ring_buffer() -> None:
     log = MessageLog(max_items=2)
     for index in range(3):
@@ -205,6 +246,7 @@ async def main() -> None:
     await scenario_chain_trace()
     await scenario_no_app_and_timeout()
     await scenario_rewrite_ignored()
+    await scenario_replay()
     scenario_ring_buffer()
     print("全部通过")
 
