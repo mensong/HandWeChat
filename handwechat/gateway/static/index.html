@@ -1342,11 +1342,14 @@
       const rows = state.messages || [];
       els.messagesCount.textContent = rows.length + " 条";
       els.messagesBody.innerHTML = rows.map((item) => {
+        const timedOut = Array.isArray(item.timed_out) ? item.timed_out : [];
+        let unhandled = "未处理";
+        if (item.reason === "deadline") unhandled = "超时";
+        else if (timedOut.length) unhandled = "超时：" + timedOut.join("、");
+        else if (item.reason === "no_app") unhandled = "无匹配";
         const handled = item.consumed_by
           ? '<span class="badge on">' + escapeHtml(item.consumed_by) + "</span>"
-          : '<span class="badge off">' +
-            (item.reason === "no_app" ? "无匹配" : item.reason === "deadline" ? "超时" : "未处理") +
-            "</span>";
+          : '<span class="badge off">' + escapeHtml(unhandled) + "</span>";
         const route = item.tried && item.tried.length
           ? item.tried.join(" → ")
           : "未询问";
@@ -1533,11 +1536,14 @@
           </div>
         </div>`;
       } else {
+        const timedOut = Array.isArray(record.timed_out) ? record.timed_out : [];
         const title = record.reason === "deadline"
           ? "超过本轮截止时间"
-          : record.reason === "no_app"
-            ? "没有应用匹配"
-            : "没有应用处理";
+          : timedOut.length
+            ? "应用超时未返回决策：" + timedOut.join("、")
+            : record.reason === "no_app"
+              ? "没有应用匹配"
+              : "没有应用处理";
         finalCard = `<div class="flow-result">
           <div class="flow-card bad">
             <div class="flow-label">${escapeHtml(title)}</div>

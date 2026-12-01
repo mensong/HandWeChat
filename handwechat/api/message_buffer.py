@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,6 +40,9 @@ class MessageBuffer:
         self._condition = threading.Condition()
         self._subscribers: list[Callable[[], None]] = []
         self._cursor = 0
+        # 进程启动毫秒戳做前缀：消息 id 跨进程重启也不会重复，
+        # 下游用它做去重/幂等时不会撞上上次运行的编号。
+        self._epoch = int(time.time() * 1000)
 
     @property
     def size(self) -> int:
@@ -59,7 +63,7 @@ class MessageBuffer:
             self._cursor += 1
             item = BufferedMessage(
                 cursor=self._cursor,
-                id=str(self._cursor),
+                id=f"{self._epoch}-{self._cursor}",
                 sender=message.sender,
                 content=message.content,
                 received_at=str(message.extra.get("listen_time") or _now_text()),
