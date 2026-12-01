@@ -83,6 +83,7 @@ def create_app(
         context_provider=upstream.context,
         message_log=message_log,
     )
+    hub.set_pin_clearer(dispatcher.clear_pin)
 
     # 没带 --config 启动时，管理接口仍写默认配置路径。
     write_path = watch_path or app_data_path("gateway_config.json")

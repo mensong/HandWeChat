@@ -109,12 +109,16 @@ class AppHub:
         self._context_provider = context_provider
         self._connections: dict[str, AppConnection] = {}
         self._pending_events: dict[str, list[dict]] = {}
+        self._clear_pin = None
 
     def set_sender(self, send_text) -> None:
         self._send_text = send_text
 
     def set_context_provider(self, context_provider) -> None:
         self._context_provider = context_provider
+
+    def set_pin_clearer(self, clear_pin) -> None:
+        self._clear_pin = clear_pin
 
     def update_config(self, config: GatewayConfig) -> None:
         self._config = config
@@ -350,6 +354,26 @@ class AppHub:
                             image,
                         )
                     )
+            elif kind == "unpin":
+                cleared = False
+                if self._clear_pin is not None:
+                    try:
+                        cleared = bool(self._clear_pin(connection.app_id))
+                    except Exception:
+                        logger.exception(
+                            "应用 %s 取消置顶失败", connection.app_id
+                        )
+                logger.info(
+                    json.dumps(
+                        {
+                            "event": "unpin_request",
+                            "app_id": connection.app_id,
+                            "cleared": cleared,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                )
             elif kind in ("ping", "pong"):
                 if kind == "pong":
                     connection.last_pong = time.monotonic()

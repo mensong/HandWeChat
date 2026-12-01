@@ -566,6 +566,15 @@ class Dispatcher:
             items=state.count,
         )
 
+    def clear_pin(self, app_id: str) -> bool:
+        """无 offer 场景下由应用主动撤销置顶，返回是否确实清除了置顶。"""
+        cleared = self.pin_manager.clear(app_id)
+        if cleared is None:
+            return False
+        self._schedule_pin_timer()
+        self._log("pin_cleared", app_id=app_id, reason="app_request")
+        return True
+
     def _apply_pin(
         self, app: AppRuntime, decision: Decision, chat_title: str
     ) -> PinState | None:
@@ -594,10 +603,7 @@ class Dispatcher:
             return pin
 
         if decision.pin is False:
-            cleared = self.pin_manager.clear(app.id)
-            if cleared is not None:
-                self._schedule_pin_timer()
-                self._log("pin_cleared", app_id=app.id, reason="app_request")
+            self.clear_pin(app.id)
         return self.pin_manager.pin
 
     def _schedule_pin_timer(self) -> None:
