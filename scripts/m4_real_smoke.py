@@ -20,8 +20,6 @@ TARGET = "文件传输助手"
 def main() -> int:
     service = ApiService(ApiConfig.load(Path("data/api_config.json")))
 
-    attached = service.attach()
-    print(f"attached: {attached}")
     health = service.health()
     print(f"health: {health}")
     assert health["version_baseline_matched"], (

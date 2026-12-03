@@ -8,12 +8,6 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
-class AttachResponse(BaseModel):
-    status: str
-    wechat_pid: Optional[int] = None
-    wechat_hwnd: str
-
-
 class HealthResponse(BaseModel):
     status: Literal["ok", "offline"]
     wechat_pid: Optional[int] = None

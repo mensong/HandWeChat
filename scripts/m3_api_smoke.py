@@ -213,11 +213,6 @@ def main() -> None:
             assert len(channels) == 3
             assert channels[2].running is True
 
-            attach = client.post("/api/v1/attach")
-            assert attach.status_code == 200, attach.text
-            assert attach.json()["status"] == "attached"
-            assert attach.json()["wechat_hwnd"] == "0xe30d24"
-
         assert channels[-1].stopped is True
 
         for logger_name in (

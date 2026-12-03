@@ -829,9 +829,6 @@
         </div>
       </div>
       <div class="toolbar">
-        <button id="btn-attach" class="icon-button" type="button" title="重新附加微信" aria-label="重新附加微信">
-          <i data-lucide="link"></i>
-        </button>
         <button id="btn-start" class="icon-button primary" type="button" title="启动 OCR 监听" aria-label="启动 OCR 监听">
           <i data-lucide="play"></i>
         </button>
@@ -1020,7 +1017,6 @@
     "use strict";
 
     const elements = {
-      attach: document.getElementById("btn-attach"),
       start: document.getElementById("btn-start"),
       stop: document.getElementById("btn-stop"),
       refresh: document.getElementById("btn-refresh"),
@@ -1569,18 +1565,6 @@
       state.socketRetryIndex = 0;
       setModeStatus("连接中");
       openSocket();
-    }
-
-    async function attach() {
-      setBusy(elements.attach, true);
-      try {
-        await post("/api/v1/attach");
-        await refreshHealth();
-      } catch (error) {
-        showError(error);
-      } finally {
-        setBusy(elements.attach, false);
-      }
     }
 
     async function setListener(running) {
@@ -2671,7 +2655,6 @@
       if (button) button.disabled = Boolean(busy);
     }
 
-    elements.attach.addEventListener("click", attach);
     elements.start.addEventListener("click", () => setListener(true));
     elements.stop.addEventListener("click", () => setListener(false));
     elements.refresh.addEventListener("click", refreshAll);

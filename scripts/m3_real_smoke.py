@@ -25,18 +25,15 @@ def main() -> int:
 
     health = service.health()
     print(
-        f"pre-attach health: status={health['status']} "
+        f"pre-start health: status={health['status']} "
         f"pid={health['wechat_pid']} version={health['wechat_version']!r}"
     )
-
-    attached = service.attach()
-    print(f"attached: {attached}")
 
     runtime = service.runtime
     assert runtime is not None, "微信附加失败"
 
     health = service.health()
-    print(f"post-attach health: {health}")
+    print(f"post-start health: {health}")
     assert health["version_baseline_matched"], (
         f"微信版本与基线不匹配：{health['wechat_version']!r}"
     )

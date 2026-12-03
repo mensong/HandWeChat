@@ -35,7 +35,6 @@ from handwechat.api.models import (
     ApiConfigResponse,
     ApiConfigSaveRequest,
     ApiConfigSavedResponse,
-    AttachResponse,
     HealthResponse,
     HistoryClearResponse,
     HistoryResponse,
@@ -60,7 +59,7 @@ from handwechat.api.service import (
     OcrChannelNotRunningError,
     SendTaskNotFoundError,
 )
-from handwechat.errors import AttachError, HWError, OcrBindError, WeChatOfflineError
+from handwechat.errors import HWError, OcrBindError, WeChatOfflineError
 from handwechat.paths import app_data_path, app_path, resource_path
 from handwechat.sending import MAX_IMAGE_BYTES
 from handwechat.version import __version__
@@ -72,8 +71,6 @@ def _error_code(exc: Exception) -> str:
         return code
     if isinstance(exc, WeChatOfflineError):
         return "WECHAT_OFFLINE"
-    if isinstance(exc, AttachError):
-        return "ATTACH_FAILED"
     if isinstance(exc, SendTaskNotFoundError):
         return "SEND_TASK_NOT_FOUND"
     if isinstance(exc, OcrChannelNotRunningError):
@@ -254,11 +251,6 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        try:
-            service.attach()
-        except HWError:
-            # WeChat may not be logged in yet. Health and attach still work.
-            pass
         yield
         service.shutdown()
 
@@ -340,10 +332,6 @@ def create_app(
     @app.get("/api/v1/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         return HealthResponse.model_validate(service.health())
-
-    @app.post("/api/v1/attach", response_model=AttachResponse)
-    def attach() -> AttachResponse:
-        return AttachResponse.model_validate(service.attach())
 
     @app.post("/api/v1/listener/start", response_model=ListenerControlResponse)
     def start_listener() -> ListenerControlResponse:

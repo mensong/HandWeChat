@@ -52,10 +52,6 @@ def main() -> None:
             assert payload["chat_type"] is None
             assert payload["send_task_active"] == 0
 
-            attach = client.post("/api/v1/attach")
-            assert attach.status_code == 409, attach.text
-            assert attach.json()["code"] == "WECHAT_OFFLINE"
-
             start = client.post("/api/v1/listener/start")
             assert start.status_code == 409, start.text
             assert start.json()["code"] == "WECHAT_OFFLINE"
@@ -90,11 +86,6 @@ def main() -> None:
             assert payload["online"] is True
             assert payload["attached"] is True
             assert payload["wechat_hwnd"] == "0xe30d24"
-
-            attach = client.post("/api/v1/attach")
-            assert attach.status_code == 200, attach.text
-            assert attach.json()["status"] == "attached"
-            assert attach.json()["wechat_hwnd"] == "0xe30d24"
 
         close_loggers()
 

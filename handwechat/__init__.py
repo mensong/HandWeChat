@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """HandWeChat current-chat OCR adapter for WeChat PC 4.x."""
 
-from handwechat.errors import AttachError, HWError, WeChatOfflineError
+from handwechat.errors import HWError, WeChatOfflineError
 from handwechat.models import (
     BaseMessage,
     MessageAttr,
@@ -18,7 +18,6 @@ from handwechat.runtime import WeChatRuntime
 from handwechat.version import __version__
 
 __all__ = [
-    "AttachError",
     "BaseMessage",
     "HWError",
     "MessageAttr",

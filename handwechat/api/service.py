@@ -206,10 +206,6 @@ class ApiService:
         with self._ocr_lock:
             return self._ocr_channel
 
-    @property
-    def attached(self) -> bool:
-        return self._find_wechat_window() is not None
-
     def health(self) -> dict:
         located = self._find_wechat_window()
         online = located is not None
@@ -250,15 +246,6 @@ class ApiService:
             "history_capacity": history_capacity,
             "history_size": history_size,
             "last_error": last_error,
-        }
-
-    def attach(self) -> dict:
-        hwnd, pid = self._require_wechat_window()
-        self._last_error = None
-        return {
-            "status": "attached",
-            "wechat_pid": pid,
-            "wechat_hwnd": f"{hwnd:#x}",
         }
 
     def start_listener(self) -> None:
