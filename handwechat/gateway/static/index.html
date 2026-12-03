@@ -236,6 +236,7 @@
       font-weight: 600;
       background: var(--surface-muted);
       color: var(--text-muted);
+      white-space: nowrap;
     }
 
     .badge.system { background: var(--warning-soft); color: var(--warning); }
@@ -475,6 +476,35 @@
     .route { font-size: 12px; color: var(--text-muted); }
     .messages-table .op-cell { text-align: right; white-space: nowrap; }
 
+    .segmented {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--surface-muted);
+      gap: 2px;
+    }
+
+    .seg {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .seg.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: var(--shadow);
+    }
+
+    .badge.dir-in { background: var(--accent-soft); color: var(--accent); }
+    .badge.dir-out { background: var(--ok-soft); color: var(--ok); }
+    .badge.dir-send { background: var(--surface-muted); color: var(--text-muted); }
+
     .trace-panel {
       position: fixed;
       top: 0; right: 0;
@@ -651,6 +681,8 @@
       color: var(--danger);
     }
 
+    .trace-actions { margin-top: 14px; }
+
     @media (max-width: 700px) {
       .trace-panel { width: 100vw; }
     }
@@ -767,9 +799,14 @@
         <div class="panel-head">
           <div>
             <h2>消息日志</h2>
-            <p class="hint">内存保留最近 200 条，网关重启后清空；点击一行查看消息经过了哪些应用。</p>
+            <p class="hint">按时间倒序展示：发送消息在上、接收消息在下；内存各保留最近 1000 条，网关重启后清空；点击一行查看详情。</p>
           </div>
           <div class="panel-actions">
+            <div class="segmented" id="message-direction">
+              <button class="seg active" data-direction="all">全部</button>
+              <button class="seg" data-direction="in">接收</button>
+              <button class="seg" data-direction="out">发送</button>
+            </div>
             <span class="pill" id="messages-count">0 条</span>
             <button class="btn" id="messages-refresh"><i data-lucide="refresh-cw"></i>刷新</button>
           </div>
@@ -779,11 +816,11 @@
             <thead>
               <tr>
                 <th>时间</th>
-                <th>发送者</th>
+                <th>方向</th>
+                <th>对象</th>
                 <th>内容</th>
-                <th>处理</th>
-                <th>耗时</th>
-                <th>途经</th>
+                <th>状态</th>
+                <th>摘要</th>
                 <th style="text-align:right">操作</th>
               </tr>
             </thead>
@@ -791,7 +828,7 @@
           </table>
           <div class="empty" id="messages-empty" hidden>
             <i data-lucide="scroll-text"></i>
-            <p id="messages-empty-text">还没有消息。网关收到消息后会出现在这里。</p>
+            <p id="messages-empty-text">还没有消息。网关收到或发送消息后会出现在这里。</p>
           </div>
         </div>
       </section>
@@ -874,7 +911,7 @@
 
   <aside class="trace-panel" id="trace-panel" aria-hidden="true">
     <div class="drawer-head">
-      <h2>消息路径</h2>
+      <h2 id="trace-title">消息路径</h2>
       <button class="btn icon ghost" id="trace-close" title="关闭"><i data-lucide="x"></i></button>
     </div>
     <div class="drawer-body" id="trace-body"></div>
@@ -934,7 +971,8 @@
       filter: "",
       editing: null,
       view: "apps",
-      messages: [],
+      events: [],
+      direction: "all",
       traceId: null,
       listenerBusy: "",
     };
@@ -958,6 +996,7 @@
       messagesBody: $("#messages-body"),
       messagesEmpty: $("#messages-empty"),
       messagesCount: $("#messages-count"),
+      traceTitle: $("#trace-title"),
     };
 
     function escapeHtml(value) {
@@ -1367,13 +1406,17 @@
 
     async function refreshMessages() {
       if (!state.token) {
-        state.messages = [];
+        state.events = [];
         renderMessages("设置管理令牌后可查看消息日志。");
         return;
       }
       try {
-        const data = await api("GET", "/api/v1/gateway/messages?limit=100");
-        state.messages = data.messages || [];
+        const data = await api(
+          "GET",
+          "/api/v1/gateway/timeline?limit=200&direction=" +
+            encodeURIComponent(state.direction)
+        );
+        state.events = data.events || [];
         renderMessages();
       } catch (error) {
         if (error.status === 401 || error.status === 403) {
@@ -1386,37 +1429,77 @@
     }
 
     function renderMessages(emptyText) {
-      const rows = state.messages || [];
+      const rows = state.events || [];
       els.messagesCount.textContent = rows.length + " 条";
       els.messagesBody.innerHTML = rows.map((item) => {
-        const timedOut = Array.isArray(item.timed_out) ? item.timed_out : [];
-        let unhandled = "未处理";
-        if (item.reason === "deadline") unhandled = "超时";
-        else if (timedOut.length) unhandled = "超时：" + timedOut.join("、");
-        else if (item.reason === "no_app") unhandled = "无匹配";
-        const handled = item.consumed_by
-          ? '<span class="badge on">' + escapeHtml(item.consumed_by) + "</span>"
-          : '<span class="badge off">' + escapeHtml(unhandled) + "</span>";
-        const route = item.tried && item.tried.length
-          ? item.tried.join(" → ")
-          : "未询问";
-        return `<tr data-trace="${escapeHtml(item.id)}">
-          <td class="time-cell">${escapeHtml(formatTime(item.received_at || item.recorded_at))}</td>
-          <td>${escapeHtml(item.sender || "-")}</td>
-          <td class="content-cell" title="${escapeHtml(item.content || "")}">${escapeHtml(shortText(item.content, 80))}</td>
-          <td>${handled}</td>
-          <td class="nums">${item.elapsed_ms ?? 0}ms</td>
-          <td class="route">${escapeHtml(route)}</td>
-          <td class="op-cell"><button class="btn small" data-replay="${escapeHtml(item.id)}" title="重新走一次应用链"><i data-lucide="rotate-ccw"></i>重放</button></td>
-        </tr>`;
+        return item.kind === "outgoing"
+          ? renderOutgoingRow(item)
+          : renderIncomingRow(item);
       }).join("");
       const empty = rows.length === 0;
       els.messagesEmpty.hidden = !empty;
       document.querySelector(".messages-table").hidden = empty;
       if (empty) {
-        $("#messages-empty-text").textContent = emptyText || "还没有消息。网关收到消息后会出现在这里。";
+        $("#messages-empty-text").textContent =
+          emptyText || "还没有消息。网关收到或发送消息后会出现在这里。";
       }
       refreshIcons();
+    }
+
+    function renderIncomingRow(item) {
+      const timedOut = Array.isArray(item.timed_out) ? item.timed_out : [];
+      let unhandled = "未处理";
+      if (item.reason === "deadline") unhandled = "超时";
+      else if (timedOut.length) unhandled = "超时：" + timedOut.join("、");
+      else if (item.reason === "no_app") unhandled = "无匹配";
+      const handled = item.consumed_by
+        ? '<span class="badge on">' + escapeHtml(item.consumed_by) + "</span>"
+        : '<span class="badge off">' + escapeHtml(unhandled) + "</span>";
+      const route = item.tried && item.tried.length
+        ? item.tried.join(" → ")
+        : "未询问";
+      const summary = route + " · " + (item.elapsed_ms ?? 0) + "ms";
+      return `<tr data-kind="incoming" data-id="${escapeHtml(item.id)}">
+        <td class="time-cell">${escapeHtml(formatTime(item.received_at || item.recorded_at))}</td>
+        <td><span class="badge dir-in">接收</span></td>
+        <td>${escapeHtml(item.sender || "-")}</td>
+        <td class="content-cell" title="${escapeHtml(item.content || "")}">${escapeHtml(shortText(item.content, 80))}</td>
+        <td>${handled}</td>
+        <td class="route">${escapeHtml(summary)}</td>
+        <td class="op-cell"><button class="btn small" data-replay="${escapeHtml(item.id)}" title="重新走一次应用链"><i data-lucide="rotate-ccw"></i>重放</button></td>
+      </tr>`;
+    }
+
+    function renderOutgoingRow(item) {
+      const status = REPLY_STATUS[item.status] ||
+        { label: item.status || "未知", cls: "disabled" };
+      const proactive = item.source !== "decision";
+      const direction = proactive
+        ? '<span class="badge dir-send">主动发送</span>'
+        : '<span class="badge dir-out">本轮回复</span>';
+      const images = (item.images || []).map((image) =>
+        "[图片] " + (image.name || "image") + " " + formatSize(image.size)
+      );
+      const content = item.text || (images.length ? images.join("、") : "（无内容）");
+      const parts = item.part_count > 1
+        ? "第 " + (item.part_index + 1) + "/" + item.part_count + " 段"
+        : "";
+      const times = [];
+      if (item.sent_at) times.push("提交 " + formatTime(item.sent_at));
+      if (item.completed_at) times.push("完成 " + formatTime(item.completed_at));
+      const summary = [parts, times.join(" · ")].filter(Boolean).join(" · ");
+      const jump = item.dispatch_id
+        ? '<button class="btn small" data-trace-jump="' + escapeHtml(item.dispatch_id) + '" title="查看对应接收消息"><i data-lucide="corner-up-left"></i>对应消息</button>'
+        : "";
+      return `<tr data-kind="outgoing" data-id="${escapeHtml(item.reply_id)}">
+        <td class="time-cell">${escapeHtml(formatTime(item.sent_at))}</td>
+        <td>${direction}</td>
+        <td>${escapeHtml(item.item_app || item.app_id || "-")}</td>
+        <td class="content-cell" title="${escapeHtml(content)}">${escapeHtml(shortText(content, 80))}</td>
+        <td><span class="badge ${status.cls}">${escapeHtml(status.label)}</span></td>
+        <td class="route">${escapeHtml(summary)}</td>
+        <td class="op-cell">${jump}</td>
+      </tr>`;
     }
 
     async function replayMessage(traceId, button) {
@@ -1666,6 +1749,7 @@
       try {
         const data = await api("GET", "/api/v1/gateway/messages/" + encodeURIComponent(traceId));
         state.traceId = traceId;
+        els.traceTitle.textContent = "消息路径";
         renderTrace(data.message);
         els.tracePanel.classList.add("open");
         els.tracePanel.setAttribute("aria-hidden", "false");
@@ -1678,6 +1762,63 @@
           toast(error.message, "bad");
         }
       }
+    }
+
+    async function openSend(replyId) {
+      try {
+        const data = await api(
+          "GET",
+          "/api/v1/gateway/sends/" + encodeURIComponent(replyId)
+        );
+        renderSendDetail(data.send);
+        els.tracePanel.classList.add("open");
+        els.tracePanel.setAttribute("aria-hidden", "false");
+        els.scrim.classList.add("show");
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) {
+          state.tokenOk = false;
+          openTokenDialog();
+        } else {
+          toast(error.message, "bad");
+        }
+      }
+    }
+
+    function renderSendDetail(entry) {
+      els.traceTitle.textContent = "发送详情";
+      const status = REPLY_STATUS[entry.status] ||
+        { label: entry.status || "未知", cls: "disabled" };
+      const proactive = entry.source !== "decision";
+      const images = (entry.images || []).map((image) =>
+        '<span class="reply-image">[图片] ' +
+        escapeHtml(image.name || "image") + " " +
+        escapeHtml(formatSize(image.size)) + "</span>"
+      );
+      const meta = `<div class="trace-meta">
+        <span class="badge ${status.cls}">${escapeHtml(status.label)}</span>
+        <span class="badge ${proactive ? "dir-send" : "dir-out"}">${proactive ? "主动发送" : "本轮回复"}</span>
+        <span class="meta">${escapeHtml(entry.chat || "未知聊天")}</span>
+        <span class="meta">应用 ${escapeHtml(entry.item_app || entry.app_id || "-")}</span>
+        ${entry.part_count > 1 ? '<span class="meta">第 ' + (entry.part_index + 1) + "/" + entry.part_count + " 段</span>" : ""}
+      </div>`;
+      const times = [];
+      if (entry.sent_at) times.push("提交 " + formatTime(entry.sent_at));
+      if (entry.completed_at) times.push("完成 " + formatTime(entry.completed_at));
+      const ids = [];
+      if (entry.task_id) ids.push("task_id " + entry.task_id);
+      if (entry.dispatch_id) ids.push("dispatch_id " + entry.dispatch_id);
+      if (entry.request_id) ids.push("request_id " + entry.request_id);
+      const body = `<div class="flow-card accent">
+        <div class="flow-label">发送内容</div>
+        <div class="flow-text mono">${escapeHtml(entry.text || "（无文本）")}</div>
+        ${images.length ? '<div class="reply-images">' + images.join("") + "</div>" : ""}
+      </div>
+      ${entry.error ? '<div class="flow-card bad"><div class="flow-label">错误</div><div class="flow-text mono">' + escapeHtml(entry.error) + "</div></div>" : ""}
+      <div class="trace-meta">${times.map((time) => '<span class="meta">' + escapeHtml(time) + "</span>").join("")}</div>
+      ${ids.length ? '<div class="skip-row mono">' + escapeHtml(ids.join(" · ")) + "</div>" : ""}
+      ${entry.dispatch_id ? '<div class="trace-actions"><button class="btn" data-trace-jump="' + escapeHtml(entry.dispatch_id) + '"><i data-lucide="corner-up-left"></i>查看对应接收消息</button></div>' : ""}`;
+      els.traceBody.innerHTML = meta + body;
+      refreshIcons();
     }
 
     function closeTrace() {
@@ -1755,14 +1896,37 @@
     });
 
     els.messagesBody.addEventListener("click", (event) => {
-      const button = event.target.closest("button[data-replay]");
-      if (button) {
+      const replay = event.target.closest("button[data-replay]");
+      if (replay) {
         event.stopPropagation();
-        replayMessage(button.dataset.replay, button);
+        replayMessage(replay.dataset.replay, replay);
         return;
       }
-      const row = event.target.closest("tr[data-trace]");
-      if (row) openTrace(row.dataset.trace);
+      const jump = event.target.closest("button[data-trace-jump]");
+      if (jump) {
+        event.stopPropagation();
+        openTrace(jump.dataset.traceJump);
+        return;
+      }
+      const row = event.target.closest("tr[data-kind]");
+      if (!row) return;
+      if (row.dataset.kind === "incoming") openTrace(row.dataset.id);
+      else openSend(row.dataset.id);
+    });
+
+    els.traceBody.addEventListener("click", (event) => {
+      const jump = event.target.closest("button[data-trace-jump]");
+      if (jump) openTrace(jump.dataset.traceJump);
+    });
+
+    document.querySelectorAll("#message-direction .seg").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.direction = button.dataset.direction;
+        document.querySelectorAll("#message-direction .seg").forEach((item) => {
+          item.classList.toggle("active", item === button);
+        });
+        refreshMessages();
+      });
     });
 
     $("#messages-refresh").addEventListener("click", refreshMessages);

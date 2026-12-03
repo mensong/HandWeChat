@@ -29,7 +29,7 @@ from handwechat.gateway.logging_setup import configure_gateway_logging
 from handwechat.gateway.pin import PinManager
 from handwechat.gateway.registry import AppRegistry
 from handwechat.gateway.sends import SendCoordinator
-from handwechat.gateway.trace import MessageLog
+from handwechat.gateway.trace import MessageLog, SendLog
 from handwechat.gateway.upstream import UpstreamClient
 from handwechat.paths import app_data_path, app_path, resource_path
 from handwechat.version import __version__
@@ -62,12 +62,14 @@ def create_app(
     upstream = UpstreamClient(config, queue)
     hub = AppHub(registry, pins, config=config)
     message_log = MessageLog()
+    send_log = SendLog()
     sender = SendCoordinator(
         upstream,
         hub.send_to,
         publish_reply=hub.broadcast_bot_reply,
         context_provider=upstream.context,
         message_log=message_log,
+        send_log=send_log,
         poll_interval=config.send_result_poll_seconds,
         timeout=config.send_result_timeout_seconds,
     )
@@ -193,7 +195,7 @@ def create_app(
     app = FastAPI(title="HandWeChat Gateway", version=__version__)
     app.router.lifespan_context = lifespan
     register_routes(
-        app, admin, message_log, upstream, dispatcher.replay
+        app, admin, message_log, send_log, upstream, dispatcher.replay
     )
 
     @app.get("/", include_in_schema=False)

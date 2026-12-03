@@ -15,7 +15,7 @@ from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
 from handwechat.gateway.config import GatewayAppConfig, parse_app
 from handwechat.gateway.dispatcher import normalize_chat_key
 from handwechat.gateway.registry import AppRegistry
-from handwechat.gateway.trace import MessageLog
+from handwechat.gateway.trace import MessageLog, SendLog, timeline
 from handwechat.gateway.upstream import UpstreamClient, UpstreamHTTPError
 
 logger = logging.getLogger("handwechat.gateway")
@@ -255,6 +255,7 @@ def register_routes(
     app: FastAPI,
     admin: GatewayAdmin,
     messages: MessageLog,
+    sends: SendLog,
     upstream: UpstreamClient,
     replay: Callable[[dict], str],
 ) -> None:
@@ -354,6 +355,31 @@ def register_routes(
         }
 
     app.include_router(messages_router)
+
+    timeline_router = APIRouter(
+        prefix="/api/v1/gateway",
+        dependencies=[Depends(require_admin)],
+    )
+
+    @timeline_router.get("/timeline")
+    async def get_timeline(limit: int = 100, direction: str = "all") -> dict:
+        if direction not in ("all", "in", "out"):
+            raise HTTPException(400, "direction 必须是 all、in 或 out")
+        items = timeline(messages, sends, limit=limit, direction=direction)
+        return {
+            "events": items,
+            "count": len(items),
+            "stored": {"messages": len(messages), "sends": len(sends)},
+        }
+
+    @timeline_router.get("/sends/{reply_id}")
+    async def get_send(reply_id: str) -> dict:
+        entry = sends.get(reply_id)
+        if entry is None:
+            raise HTTPException(404, "发送记录不存在或已滑出日志")
+        return {"send": entry}
+
+    app.include_router(timeline_router)
 
 
 def _ensure_current_chat(

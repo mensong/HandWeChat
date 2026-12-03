@@ -12,7 +12,7 @@ from dataclasses import replace
 from typing import Awaitable, Callable
 
 from handwechat.gateway.models import BotReply, ReplyIdGenerator, now_iso
-from handwechat.gateway.trace import MessageLog, clip
+from handwechat.gateway.trace import MessageLog, SendLog, clip
 from handwechat.gateway.upstream import UpstreamClient
 
 logger = logging.getLogger("handwechat.gateway")
@@ -32,6 +32,7 @@ class SendCoordinator:
         context_provider: ContextFunc | None = None,
         reply_ids: ReplyIdGenerator | None = None,
         message_log: MessageLog | None = None,
+        send_log: SendLog | None = None,
         poll_interval: float = 0.5,
         timeout: float = 30.0,
     ) -> None:
@@ -41,6 +42,7 @@ class SendCoordinator:
         self._context_provider = context_provider
         self._reply_ids = reply_ids or ReplyIdGenerator()
         self._message_log = message_log
+        self._send_log = send_log
         self._poll_interval = max(0.05, float(poll_interval))
         self._timeout = max(1.0, float(timeout))
         self._tasks: set[asyncio.Task] = set()
@@ -144,7 +146,7 @@ class SendCoordinator:
             result = await self._upstream.send_text(text, image=image)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
-            self._record_reply(
+            self._record_send(
                 dispatch_id,
                 reply_id=reply_id,
                 source=source,
@@ -200,7 +202,7 @@ class SendCoordinator:
             part_index=part_index,
             part_count=part_count,
         )
-        self._record_reply(
+        self._record_send(
             dispatch_id,
             reply_id=reply_id,
             source=source,
@@ -210,6 +212,7 @@ class SendCoordinator:
             text=text,
             image=image,
             status=record_status,
+            task_id=task_id,
             sent_at=sent_at,
             completed_at=record_completed,
             error=None,
@@ -390,17 +393,31 @@ class SendCoordinator:
             request_id=request_id,
         )
 
-    def _record_reply(
+    def _record_send(
         self, dispatch_id: str, *, image: dict | None, **fields
     ) -> None:
-        if self._message_log is None or not dispatch_id:
-            return
+        """写入发送日志；带 dispatch_id 时同时并入原消息轨迹。"""
+
         entry = dict(fields)
+        entry["dispatch_id"] = str(dispatch_id or "")
         entry["text"] = clip(str(entry.get("text") or ""))
         entry["images"] = [self._image_meta(image)] if image else []
+        if self._send_log is not None:
+            context = self._context()
+            self._send_log.append(
+                {
+                    **entry,
+                    "chat": str(context.get("chat_title") or ""),
+                    "chat_type": context.get("chat_type"),
+                }
+            )
+        if self._message_log is None or not dispatch_id:
+            return
         self._message_log.append_reply(dispatch_id, entry)
 
     def _update_reply(self, dispatch_id: str, reply_id: str, **fields) -> None:
+        if self._send_log is not None:
+            self._send_log.update(reply_id, **fields)
         if self._message_log is None or not dispatch_id:
             return
         self._message_log.update_reply(dispatch_id, reply_id, **fields)
