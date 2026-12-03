@@ -190,7 +190,64 @@ class SendResult:
         )
 
 
+@dataclass(frozen=True)
+class BotReply:
+    """机器人实际发出的消息；仅在上游最终发送成功后广播。"""
+
+    reply_id: str = ""
+    chat_title: str = ""
+    chat_type: Optional[str] = None
+    text: str = ""
+    images: tuple[dict, ...] = ()
+    item_id: str = ""
+    item_app: str = ""
+    sent_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    task_id: str = ""
+    status: str = ""
+    part_index: int = 0
+    part_count: int = 1
+    app_id: str = ""
+    dispatch_id: str = ""
+    offer_id: str = ""
+    request_id: str = ""
+
+    @classmethod
+    def from_payload(cls, payload: dict) -> "BotReply":
+        data = payload if isinstance(payload, dict) else {}
+        reply = data.get("reply")
+        reply = reply if isinstance(reply, dict) else {}
+        chat = data.get("chat")
+        chat = chat if isinstance(chat, dict) else {}
+        source = data.get("source")
+        source = source if isinstance(source, dict) else {}
+        raw_images = reply.get("images")
+        images: list[dict] = []
+        if isinstance(raw_images, list):
+            images = [item for item in raw_images if isinstance(item, dict)]
+        return cls(
+            reply_id=str(data.get("reply_id") or ""),
+            chat_title=str(chat.get("title") or ""),
+            chat_type=chat.get("type"),
+            text=str(reply.get("text") or ""),
+            images=tuple(images),
+            item_id=str(reply.get("item_id") or ""),
+            item_app=str(reply.get("item_app") or ""),
+            sent_at=reply.get("sent_at"),
+            completed_at=reply.get("completed_at"),
+            task_id=str(reply.get("task_id") or ""),
+            status=str(reply.get("status") or ""),
+            part_index=int(reply.get("part_index") or 0),
+            part_count=int(reply.get("part_count") or 1),
+            app_id=str(source.get("app_id") or ""),
+            dispatch_id=str(source.get("dispatch_id") or ""),
+            offer_id=str(source.get("offer_id") or ""),
+            request_id=str(source.get("request_id") or ""),
+        )
+
+
 SendResultHandler = Callable[[SendResult], Any]
+BotReplyHandler = Callable[[BotReply], Any]
 ChatHandler = Callable[[ChatInfo], Any]
 StateHandler = Callable[[GatewayContext], Any]
 
@@ -216,6 +273,7 @@ class GatewayClient:
         on_pin_expired: Optional[PinHandler] = None,
         on_connected: Optional[ConnectHandler] = None,
         on_send_result: Optional[SendResultHandler] = None,
+        on_bot_reply: Optional[BotReplyHandler] = None,
         on_chat_changed: Optional[ChatHandler] = None,
         on_upstream_state: Optional[StateHandler] = None,
         reconnect_seconds: float = 3.0,
@@ -233,6 +291,7 @@ class GatewayClient:
         self.on_pin_expired = on_pin_expired
         self.on_connected = on_connected
         self.on_send_result = on_send_result
+        self.on_bot_reply = on_bot_reply
         self.on_chat_changed = on_chat_changed
         self.on_upstream_state = on_upstream_state
         self.reconnect_seconds = max(0.5, float(reconnect_seconds))
@@ -479,6 +538,10 @@ class GatewayClient:
         elif kind == "send_result":
             await _maybe_await(
                 self.on_send_result, SendResult.from_payload(payload)
+            )
+        elif kind == "bot_reply":
+            await _maybe_await(
+                self.on_bot_reply, BotReply.from_payload(payload)
             )
         elif kind == "upstream_state":
             previous = self.context

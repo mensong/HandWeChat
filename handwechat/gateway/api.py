@@ -61,16 +61,19 @@ def create_app(
     queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, config.queue_size))
     upstream = UpstreamClient(config, queue)
     hub = AppHub(registry, pins, config=config)
+    message_log = MessageLog()
     sender = SendCoordinator(
         upstream,
         hub.send_to,
+        publish_reply=hub.broadcast_bot_reply,
+        context_provider=upstream.context,
+        message_log=message_log,
         poll_interval=config.send_result_poll_seconds,
         timeout=config.send_result_timeout_seconds,
     )
     hub.set_sender(sender.send_from_app)
     hub.set_context_provider(upstream.context)
     stats = GatewayStats()
-    message_log = MessageLog()
     dispatcher = Dispatcher(
         registry,
         pins,

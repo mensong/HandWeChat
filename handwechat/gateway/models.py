@@ -80,6 +80,69 @@ class IncomingMessage:
         }
 
 
+@dataclass(frozen=True)
+class BotReply:
+    """一次 bot_reply 广播的完整内容，只在最终发送成功后发布。"""
+
+    reply_id: str
+    chat_title: str
+    chat_type: str | None
+    text: str
+    images: tuple[dict, ...]
+    item_id: str
+    item_app: str
+    sent_at: str
+    completed_at: str
+    task_id: str
+    status: str
+    part_index: int
+    part_count: int
+    app_id: str
+    dispatch_id: str
+    offer_id: str
+    request_id: str
+
+    def to_payload(self) -> dict:
+        return {
+            "type": "bot_reply",
+            "reply_id": self.reply_id,
+            "chat": {"title": self.chat_title, "type": self.chat_type},
+            "reply": {
+                "role": "bot",
+                "text": self.text,
+                "images": [dict(image) for image in self.images],
+                "item_id": self.item_id,
+                "item_app": self.item_app,
+                "sent_at": self.sent_at,
+                "completed_at": self.completed_at,
+                "task_id": self.task_id,
+                "status": self.status,
+                "part_index": self.part_index,
+                "part_count": self.part_count,
+            },
+            "source": {
+                "app_id": self.app_id,
+                "dispatch_id": self.dispatch_id,
+                "offer_id": self.offer_id,
+                "request_id": self.request_id,
+            },
+        }
+
+
+class ReplyIdGenerator:
+    """网关进程内单调唯一标识：启动毫秒戳 + 自增游标。"""
+
+    def __init__(self, epoch_ms: int | None = None) -> None:
+        self._epoch = (
+            int(time.time() * 1000) if epoch_ms is None else int(epoch_ms)
+        )
+        self._counter = 0
+
+    def next(self) -> str:
+        self._counter += 1
+        return f"{self._epoch}-{self._counter}"
+
+
 @dataclass
 class PinState:
     """临时置顶：某个应用在一段时间内拥有最高优先级。"""

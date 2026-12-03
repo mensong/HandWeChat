@@ -79,7 +79,14 @@ class ResponseState:
         parts: list[dict] = []
         for item in self._items:
             if item.text:
-                parts.append({"text": item.text, "image": None})
+                parts.append(
+                    {
+                        "text": item.text,
+                        "image": None,
+                        "item_id": item.id,
+                        "item_app": item.app,
+                    }
+                )
             for name, data in item.images.items():
                 parts.append(
                     {
@@ -87,7 +94,10 @@ class ResponseState:
                         "image": {
                             "name": name,
                             "data": base64.b64encode(data).decode("ascii"),
+                            "size": len(data),
                         },
+                        "item_id": item.id,
+                        "item_app": item.app,
                     }
                 )
         return parts

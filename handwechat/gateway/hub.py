@@ -297,6 +297,35 @@ class AppHub:
             except Exception:
                 continue
 
+    async def broadcast_bot_reply(self, payload: dict) -> None:
+        """机器人回复广播：发给所有在线应用，单个连接失败不影响其他连接。"""
+
+        connections = list(self._connections.values())
+        if not connections:
+            return
+        await asyncio.gather(
+            *(
+                self._send_bot_reply(connection, payload)
+                for connection in connections
+            ),
+            return_exceptions=True,
+        )
+
+    async def _send_bot_reply(
+        self, connection: AppConnection, payload: dict
+    ) -> None:
+        try:
+            await asyncio.wait_for(
+                connection.send_json(payload),
+                timeout=_MAX_SEND_SECONDS,
+            )
+        except Exception:
+            logger.debug(
+                "bot_reply 推送失败：app_id=%s",
+                connection.app_id,
+                exc_info=True,
+            )
+
     async def close(self, app_id: str) -> None:
         connection = self._connections.pop(app_id, None)
         if connection is None:

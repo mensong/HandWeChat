@@ -604,6 +604,53 @@
       color: var(--text-muted);
     }
 
+    .reply-list {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .reply-item {
+      background: var(--surface-muted);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+
+    .reply-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .reply-source, .reply-app, .reply-time {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .reply-text {
+      margin-top: 4px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .reply-images {
+      margin-top: 4px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .reply-error {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--danger);
+    }
+
     @media (max-width: 700px) {
       .trace-panel { width: 100vw; }
     }
@@ -1490,6 +1537,66 @@
       </div>`;
     }
 
+    const REPLY_STATUS = {
+      queued: { label: "发送中", cls: "disabled" },
+      success: { label: "成功", cls: "on" },
+      failed: { label: "失败", cls: "off" },
+      unknown: { label: "未知", cls: "off" },
+    };
+
+    function formatSize(bytes) {
+      const value = Number(bytes) || 0;
+      if (value < 1024) return value + "B";
+      if (value < 1024 * 1024) return (value / 1024).toFixed(1) + "KB";
+      return (value / 1024 / 1024).toFixed(1) + "MB";
+    }
+
+    function renderReplies(record) {
+      const replies = Array.isArray(record.replies) ? record.replies : [];
+      if (replies.length) {
+        return '<div class="reply-list">' + replies.map((item) => {
+          const status = REPLY_STATUS[item.status] ||
+            { label: item.status || "未知", cls: "disabled" };
+          const times = [];
+          if (item.sent_at) times.push("提交 " + formatTime(item.sent_at));
+          if (item.completed_at) times.push("完成 " + formatTime(item.completed_at));
+          const images = (item.images || []).map((image) =>
+            '<span class="reply-image">[图片] ' +
+            escapeHtml(image.name || "image") + " " +
+            escapeHtml(formatSize(image.size)) + "</span>"
+          );
+          return '<div class="reply-item">' +
+            '<div class="reply-head">' +
+              '<span class="badge ' + status.cls + '">' +
+              escapeHtml(status.label) + "</span>" +
+              '<span class="reply-source">' +
+              (item.source === "send" ? "主动发送" : "本轮回复") + "</span>" +
+              '<span class="reply-app">' +
+              escapeHtml(item.item_app || item.app_id || "") + "</span>" +
+              '<span class="reply-time">' +
+              escapeHtml(times.join(" · ")) + "</span>" +
+            "</div>" +
+            (item.text
+              ? '<div class="reply-text">' + escapeHtml(item.text) + "</div>"
+              : "") +
+            (images.length
+              ? '<div class="reply-images">' + images.join("") + "</div>"
+              : "") +
+            (item.error
+              ? '<div class="reply-error">' + escapeHtml(item.error) + "</div>"
+              : "") +
+            "</div>";
+        }).join("") + "</div>";
+      }
+      if (record.reply && record.reply.text) {
+        return '<div class="content-box"><span class="box-tag">回复内容（' +
+          record.reply.parts + " 条）</span>" +
+          escapeHtml(record.reply.text) +
+          "</div>";
+      }
+      return '<div class="skip-row">没有产生回复内容</div>';
+    }
+
     function renderTrace(record) {
       const steps = record.steps || [];
       const asked = new Set(record.tried || []);
@@ -1522,12 +1629,7 @@
 
       let finalCard = "";
       if (record.consumed_by) {
-        const reply = record.reply && record.reply.text
-          ? '<div class="content-box"><span class="box-tag">回复内容（' +
-            record.reply.parts + " 条）</span>" +
-            escapeHtml(record.reply.text) +
-            "</div>"
-          : '<div class="skip-row">没有产生回复内容</div>';
+        const reply = renderReplies(record);
         finalCard = `<div class="flow-result">
           <div class="flow-card accent">
             <div class="flow-label">最终处理：${escapeHtml(finalName)}</div>

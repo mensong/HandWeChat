@@ -4,16 +4,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import time
+from dataclasses import replace
 from typing import Awaitable, Callable
 
+from handwechat.gateway.models import BotReply, ReplyIdGenerator, now_iso
+from handwechat.gateway.trace import MessageLog, clip
 from handwechat.gateway.upstream import UpstreamClient
 
 logger = logging.getLogger("handwechat.gateway")
 
 NotifyFunc = Callable[[str, dict], Awaitable[bool]]
+PublishReplyFunc = Callable[[dict], Awaitable[None]]
+ContextFunc = Callable[[], dict]
 
 
 class SendCoordinator:
@@ -22,11 +28,19 @@ class SendCoordinator:
         upstream: UpstreamClient,
         notify: NotifyFunc,
         *,
+        publish_reply: PublishReplyFunc | None = None,
+        context_provider: ContextFunc | None = None,
+        reply_ids: ReplyIdGenerator | None = None,
+        message_log: MessageLog | None = None,
         poll_interval: float = 0.5,
         timeout: float = 30.0,
     ) -> None:
         self._upstream = upstream
         self._notify = notify
+        self._publish_reply = publish_reply
+        self._context_provider = context_provider
+        self._reply_ids = reply_ids or ReplyIdGenerator()
+        self._message_log = message_log
         self._poll_interval = max(0.05, float(poll_interval))
         self._timeout = max(1.0, float(timeout))
         self._tasks: set[asyncio.Task] = set()
@@ -65,8 +79,11 @@ class SendCoordinator:
                     offer_id=offer_id,
                     request_id="",
                     image=image,
+                    item_id=str(part.get("item_id") or ""),
+                    item_app=str(part.get("item_app") or app_id),
                     part_index=index,
                     part_count=total,
+                    source="decision",
                 )
                 if ok:
                     sent += 1
@@ -91,8 +108,11 @@ class SendCoordinator:
                 offer_id="",
                 request_id=request_id,
                 image=image,
+                item_id="",
+                item_app=app_id,
                 part_index=0,
                 part_count=1,
+                source="send",
             )
 
     async def close(self) -> None:
@@ -112,13 +132,35 @@ class SendCoordinator:
         offer_id: str,
         request_id: str,
         image: dict | None = None,
+        item_id: str = "",
+        item_app: str = "",
         part_index: int,
         part_count: int,
+        source: str,
     ) -> bool:
+        reply_id = self._reply_ids.next()
+        sent_at = now_iso()
         try:
             result = await self._upstream.send_text(text, image=image)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+            self._record_reply(
+                dispatch_id,
+                reply_id=reply_id,
+                source=source,
+                app_id=app_id,
+                item_id=item_id,
+                item_app=item_app or app_id,
+                text=text,
+                image=image,
+                status="failed",
+                sent_at=sent_at,
+                completed_at=now_iso(),
+                error=error,
+                part_index=part_index,
+                part_count=part_count,
+                request_id=request_id,
+            )
             await self._notify_safe(
                 app_id,
                 self._payload(
@@ -138,6 +180,43 @@ class SendCoordinator:
 
         task_id = str(result.get("task_id") or "")
         status = str(result.get("status") or "queued")
+        # 没有 task_id 时无法再查终态，直接采用上游本次返回的状态。
+        record_status = "queued" if task_id else status
+        record_completed = "" if task_id else sent_at
+        reply = self._build_reply(
+            reply_id=reply_id,
+            text=text,
+            image=image,
+            app_id=app_id,
+            dispatch_id=dispatch_id,
+            offer_id=offer_id,
+            request_id=request_id,
+            item_id=item_id,
+            item_app=item_app or app_id,
+            sent_at=sent_at,
+            task_id=task_id,
+            status="queued",
+            completed_at="",
+            part_index=part_index,
+            part_count=part_count,
+        )
+        self._record_reply(
+            dispatch_id,
+            reply_id=reply_id,
+            source=source,
+            app_id=app_id,
+            item_id=item_id,
+            item_app=item_app or app_id,
+            text=text,
+            image=image,
+            status=record_status,
+            sent_at=sent_at,
+            completed_at=record_completed,
+            error=None,
+            part_index=part_index,
+            part_count=part_count,
+            request_id=request_id,
+        )
         await self._notify_safe(
             app_id,
             self._payload(
@@ -158,6 +237,7 @@ class SendCoordinator:
                 {
                     "event": "reply",
                     "app_id": app_id,
+                    "reply_id": reply_id,
                     "dispatch_id": dispatch_id,
                     "request_id": request_id,
                     "task_id": task_id,
@@ -165,6 +245,7 @@ class SendCoordinator:
                     "part_count": part_count,
                     "text": text[:200],
                     "image": bool(image),
+                    "source": source,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -174,6 +255,7 @@ class SendCoordinator:
             task = asyncio.create_task(
                 self._poll(
                     task_id,
+                    reply=reply,
                     app_id=app_id,
                     dispatch_id=dispatch_id,
                     offer_id=offer_id,
@@ -190,6 +272,7 @@ class SendCoordinator:
         self,
         task_id: str,
         *,
+        reply: BotReply,
         app_id: str,
         dispatch_id: str,
         offer_id: str,
@@ -209,6 +292,14 @@ class SendCoordinator:
                 continue
             status = str(task.get("status") or "")
             if status in ("success", "failed"):
+                completed_at = now_iso()
+                self._update_reply(
+                    dispatch_id,
+                    reply.reply_id,
+                    status=status,
+                    completed_at=completed_at,
+                    error=task.get("error_message"),
+                )
                 await self._notify_safe(
                     app_id,
                     self._payload(
@@ -226,7 +317,22 @@ class SendCoordinator:
                         error_code=task.get("error_code"),
                     ),
                 )
+                if status == "success":
+                    await self._publish(
+                        replace(
+                            reply,
+                            status="success",
+                            completed_at=completed_at,
+                        )
+                    )
                 return
+        self._update_reply(
+            dispatch_id,
+            reply.reply_id,
+            status="unknown",
+            completed_at=now_iso(),
+            error="发送结果查询超时",
+        )
         await self._notify_safe(
             app_id,
             self._payload(
@@ -243,6 +349,91 @@ class SendCoordinator:
                 error="发送结果查询超时",
             ),
         )
+
+    def _build_reply(
+        self,
+        *,
+        reply_id: str,
+        text: str,
+        image: dict | None,
+        app_id: str,
+        dispatch_id: str,
+        offer_id: str,
+        request_id: str,
+        item_id: str,
+        item_app: str,
+        sent_at: str,
+        task_id: str,
+        status: str,
+        completed_at: str,
+        part_index: int,
+        part_count: int,
+    ) -> BotReply:
+        context = self._context()
+        return BotReply(
+            reply_id=reply_id,
+            chat_title=str(context.get("chat_title") or ""),
+            chat_type=context.get("chat_type"),
+            text=text,
+            images=(self._image_meta(image),) if image else (),
+            item_id=item_id,
+            item_app=item_app,
+            sent_at=sent_at,
+            completed_at=completed_at,
+            task_id=task_id,
+            status=status,
+            part_index=part_index,
+            part_count=part_count,
+            app_id=app_id,
+            dispatch_id=dispatch_id,
+            offer_id=offer_id,
+            request_id=request_id,
+        )
+
+    def _record_reply(
+        self, dispatch_id: str, *, image: dict | None, **fields
+    ) -> None:
+        if self._message_log is None or not dispatch_id:
+            return
+        entry = dict(fields)
+        entry["text"] = clip(str(entry.get("text") or ""))
+        entry["images"] = [self._image_meta(image)] if image else []
+        self._message_log.append_reply(dispatch_id, entry)
+
+    def _update_reply(self, dispatch_id: str, reply_id: str, **fields) -> None:
+        if self._message_log is None or not dispatch_id:
+            return
+        self._message_log.update_reply(dispatch_id, reply_id, **fields)
+
+    @staticmethod
+    def _image_meta(image: dict) -> dict:
+        size = image.get("size")
+        if size is None:
+            try:
+                size = len(base64.b64decode(image.get("data") or ""))
+            except Exception:
+                size = 0
+        return {
+            "name": str(image.get("name") or "image"),
+            "size": max(0, int(size or 0)),
+        }
+
+    def _context(self) -> dict:
+        if self._context_provider is None:
+            return {}
+        try:
+            return self._context_provider() or {}
+        except Exception:
+            logger.debug("读取上游上下文失败", exc_info=True)
+            return {}
+
+    async def _publish(self, reply: BotReply) -> None:
+        if self._publish_reply is None:
+            return
+        try:
+            await self._publish_reply(reply.to_payload())
+        except Exception:
+            logger.debug("bot_reply 广播失败", exc_info=True)
 
     async def _notify_safe(self, app_id: str, payload: dict) -> None:
         try:

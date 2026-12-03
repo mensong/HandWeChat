@@ -64,12 +64,12 @@ $initLines = @(
     "# -*- coding: utf-8 -*-",
     '"""HandWeChat message gateway consumer SDK."""',
     "",
-    "from $packageName.client import GatewayClient, Offer, PinInfo, GatewayContext, SendResult, ChatInfo",
+    "from $packageName.client import GatewayClient, Offer, PinInfo, GatewayContext, SendResult, BotReply, ChatInfo",
     "from $packageName.protocol import Decision, ResponseImage, ResponseItem, PROTOCOL_VERSION",
     "",
     ('__version__ = "' + $Version + '"'),
     "",
-    '__all__ = ["GatewayClient", "Offer", "PinInfo", "GatewayContext", "SendResult", "ChatInfo", "Decision", "ResponseImage", "ResponseItem", "PROTOCOL_VERSION"]',
+    '__all__ = ["GatewayClient", "Offer", "PinInfo", "GatewayContext", "SendResult", "BotReply", "ChatInfo", "Decision", "ResponseImage", "ResponseItem", "PROTOCOL_VERSION"]',
     ""
 )
 [IO.File]::WriteAllText(
